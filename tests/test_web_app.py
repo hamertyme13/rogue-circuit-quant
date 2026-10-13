@@ -41,6 +41,7 @@ def test_live_readiness_blocks_prior_session_order_intent(tmp_path):
             "status": "observed",
         }],
         "latest_checks": [],
+        "reconciliation_events": [],
     }
 
 

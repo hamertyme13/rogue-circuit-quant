@@ -57,6 +57,7 @@ from live.daily_scheduler import DailyPaperScheduler
 from live.candidate_readiness import LiveCandidateEvaluator
 from live.market_selection import DiversifiedMarketSelector
 from live.market_health import MarketHealthEngine
+from live.order_reconciliation import classify_order
 from live.paper_validation import (
     PaperTradingValidator,
     PaperValidationConfig,
@@ -803,6 +804,10 @@ class WebCommandCenter:
     def _live_order_journal_status(self):
         rows = self.ledger.live_order_intents()
         checks = self.ledger.latest_live_order_checks()
+        events = self.ledger.live_reconciliation_events()
+        latest_events = {}
+        for event in events:
+            latest_events.setdefault(event["client_order_id"], dict(event))
         return {
             "attempts": len(rows),
             "uncertain": sum(
@@ -823,6 +828,7 @@ class WebCommandCenter:
                 for row in rows if row["status"] != "reconciled_no_fill"
             ],
             "latest_checks": [dict(check) for check in checks],
+            "reconciliation_events": list(latest_events.values()),
         }
 
     def resolve_canceled_live_order(self, payload):
@@ -874,6 +880,8 @@ class WebCommandCenter:
         """Inspect known Kraken orders without changing the live-order lock."""
         results = []
         for intent in self.ledger.live_order_intents():
+            order = None
+            lookup_failed = False
             result = {
                 "client_order_id": intent["client_order_id"],
                 "order_id": intent["order_id"],
@@ -986,7 +994,11 @@ class WebCommandCenter:
                             "Order matches, but fills are missing or inconsistent."
                         )
                 except Exception:
+                    lookup_failed = order is None
                     result["reason"] = "Kraken order, fill, or balance lookup failed; manual review required."
+            observation = classify_order(intent, order, lookup_failed)
+            self.ledger.record_live_reconciliation(observation.as_dict())
+            result["reconciliation_state"] = observation.state
             results.append(result)
             self.ledger.record_live_order_check(result)
         return {

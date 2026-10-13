@@ -907,6 +907,68 @@ class InvestmentLedger:
                 """
             ).fetchall()
 
+    def record_live_reconciliation(self, observation: dict) -> bool:
+        """Append a changed observation; a repeated snapshot is idempotent."""
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            intent = conn.execute(
+                "SELECT status FROM live_order_intents WHERE client_order_id = ?",
+                (observation["client_order_id"],),
+            ).fetchone()
+            if intent is None:
+                raise ValueError("Unknown live order intent.")
+            last = conn.execute(
+                """
+                SELECT * FROM live_order_reconciliation_events
+                WHERE client_order_id = ? ORDER BY id DESC LIMIT 1
+                """,
+                (observation["client_order_id"],),
+            ).fetchone()
+            fields = {
+                "exchange_order_id": "exchange_order_id",
+                "new_status": "state",
+                "exchange_status": "exchange_status",
+                "filled_quantity": "filled_quantity",
+                "remaining_quantity": "remaining_quantity",
+                "average_fill_price": "average_fill_price",
+                "reason": "reason",
+            }
+            if last is not None and all(
+                last[column] == observation[key] for column, key in fields.items()
+            ):
+                return False
+            conn.execute(
+                """
+                INSERT INTO live_order_reconciliation_events (
+                    client_order_id, exchange_order_id, previous_status,
+                    new_status, exchange_status, filled_quantity,
+                    remaining_quantity, average_fill_price, reason, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    observation["client_order_id"], observation["exchange_order_id"],
+                    last["new_status"] if last else intent["status"].upper(),
+                    observation["state"], observation["exchange_status"],
+                    observation["filled_quantity"], observation["remaining_quantity"],
+                    observation["average_fill_price"], observation["reason"], self._now(),
+                ),
+            )
+            return True
+
+    def live_reconciliation_events(self, client_order_id: str | None = None):
+        with self._connect() as conn:
+            if client_order_id is None:
+                return conn.execute(
+                    "SELECT * FROM live_order_reconciliation_events ORDER BY id DESC"
+                ).fetchall()
+            return conn.execute(
+                """
+                SELECT * FROM live_order_reconciliation_events
+                WHERE client_order_id = ? ORDER BY id DESC
+                """,
+                (client_order_id,),
+            ).fetchall()
+
     @staticmethod
     def _live_order_block_reason(conn, session_id, max_session_orders):
         rows = conn.execute(
@@ -1177,6 +1239,29 @@ class InvestmentLedger:
                     conn.execute(
                         f"ALTER TABLE live_order_checks ADD COLUMN {name} {declaration}"
                     )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS live_order_reconciliation_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    client_order_id TEXT NOT NULL REFERENCES live_order_intents(client_order_id),
+                    exchange_order_id TEXT NOT NULL,
+                    previous_status TEXT NOT NULL,
+                    new_status TEXT NOT NULL,
+                    exchange_status TEXT NOT NULL,
+                    filled_quantity REAL,
+                    remaining_quantity REAL,
+                    average_fill_price REAL,
+                    reason TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE INDEX IF NOT EXISTS live_order_reconciliation_events_intent
+                ON live_order_reconciliation_events (client_order_id, id)
+                """
+            )
 
     def _connect(self):
 

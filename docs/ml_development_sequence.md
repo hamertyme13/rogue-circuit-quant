@@ -403,3 +403,10 @@ open orders, partial fills, mismatches, and lookup failures remain `uncertain`
 and freeze further live submissions. This avoids treating a partial sell as a
 fully closed local position. It does not enable live submission or resolve
 historical filled positions after restart.
+
+## Reconciliation Engine Follow-Up
+
+The explicit Kraken check now also classifies matching known-ID orders through
+a deterministic state machine and saves append-only, deduplicated state events.
+Missing IDs, failed queries, and mismatches remain unknown or uncertain. The
+intent lock remains unchanged. See `docs/ORDER_RECONCILIATION.md`.
