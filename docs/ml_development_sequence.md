@@ -347,3 +347,59 @@ the remaining attempts in the same two-order session; a later session is
 blocked until prior orders are reconciled. The journal is fail-closed when
 unavailable. This sprint does not add a manual clear switch: exchange order
 status and owned positions must be reconciled first, and no live order was sent.
+
+## Sprint 31 - Read-Only Live-Order Inspection
+
+The Trading Stage can explicitly query Kraken for journaled orders with a known
+exchange order ID. It displays exchange status, filled amount, and whether the
+order identity and requested amount match the local intent. An intent without
+an exchange ID, a failed lookup, or mismatched details remains unresolved.
+This check never changes the journal, unlocks live trading, or submits an order.
+Position and fill reconciliation is still required before any future unlock.
+
+## Sprint 32 - Durable Reconciliation Evidence
+
+Each explicit read-only order check now records a timestamped, sanitized result
+in SQLite. The latest result for each intent is visible after restart. Checks
+are evidence only: they do not change the journal status or unlock trading.
+
+## Sprint 33 - Fill and Balance Reconciliation Evidence
+
+The explicit order check now follows Kraken's order-linked trade IDs and
+compares unique trade quantities, symbols, sides, and order IDs against the
+exchange-reported fill quantity. It also reads the current base-asset spot
+balance to show whether a filled buy is covered by account holdings. This is
+not ownership attribution: deposits, earlier holdings, later trades, and fees
+can change that balance. Missing trade IDs, partial data, or failed balance
+reads remain visible as unresolved evidence. No check clears the live lock.
+
+## Sprint 34 - Pre-Order Balance Baseline
+
+Before a real order can be submitted, the app now reads the base-asset spot
+balance and saves it atomically with the durable order intent. A failed balance
+read prevents submission. Later read-only checks compare the balance delta to
+the order-linked fills, accounting for explicitly reported base-asset fees.
+Missing fee data or older intents without a baseline stay inconclusive. Other
+account activity can create the same delta, so a consistent movement is only
+supporting evidence, never ownership proof or permission to unlock trading.
+
+## Sprint 35 - Explicit Zero-Fill Resolution
+
+An operator can now select an unresolved intent and request a fresh Kraken
+check. Only an exact order-ID, market, side, quantity, and available client-ID
+match with terminal canceled/expired status, zero filled quantity, and an empty
+trade list can be marked `reconciled_no_fill`. This transition is durable and
+keeps the attempted order in the journal and session count. Open, filled,
+ambiguous, mismatched, and ID-less intents remain locked. The action does not
+enable Limited Live, create an order, or infer ownership of existing holdings.
+
+## Sprint 36 - Full-Fill Submission Boundary
+
+The Limited Live submission boundary now always queries Kraken after an order
+request, even when the initial response claims completion. Only a matching
+exchange ID, market, side, client ID when provided, requested amount, terminal
+closed status, and fully filled quantity can become `observed`. Missing IDs,
+open orders, partial fills, mismatches, and lookup failures remain `uncertain`
+and freeze further live submissions. This avoids treating a partial sell as a
+fully closed local position. It does not enable live submission or resolve
+historical filled positions after restart.

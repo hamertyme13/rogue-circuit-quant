@@ -800,6 +800,7 @@ class InvestmentLedger:
     def begin_live_order(
         self, session_id: str, client_order_id: str, symbol: str,
         side: str, quantity: float, max_session_orders: int,
+        base_balance_before: float | None = None,
     ):
         if not session_id or not client_order_id:
             raise RuntimeError("Live order requires a durable session and client ID.")
@@ -815,11 +816,11 @@ class InvestmentLedger:
                 """
                 INSERT INTO live_order_intents (
                     client_order_id, session_id, symbol, side, quantity,
-                    status, order_id, created_at, updated_at
-                ) VALUES (?, ?, ?, ?, ?, 'pending', '', ?, ?)
+                    status, order_id, created_at, updated_at, base_balance_before
+                ) VALUES (?, ?, ?, ?, ?, 'pending', '', ?, ?, ?)
                 """,
                 (client_order_id, session_id, symbol, side,
-                 float(quantity), now, now),
+                 float(quantity), now, now, base_balance_before),
             )
 
     def update_live_order(
@@ -845,6 +846,67 @@ class InvestmentLedger:
                 "SELECT * FROM live_order_intents ORDER BY created_at DESC"
             ).fetchall()
 
+    def resolve_zero_fill_live_order(self, client_order_id: str, order_id: str):
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            cursor = conn.execute(
+                """
+                UPDATE live_order_intents
+                SET status = 'reconciled_no_fill', updated_at = ?
+                WHERE client_order_id = ? AND order_id = ?
+                  AND status IN ('observed', 'uncertain')
+                """,
+                (self._now(), client_order_id, order_id),
+            )
+            if cursor.rowcount != 1:
+                raise RuntimeError("Live order intent changed during reconciliation.")
+            conn.execute(
+                """
+                INSERT INTO audit_log (actor, action, detail, source, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    "local-user", "live_order_zero_fill_reconciled",
+                    f"{client_order_id} / {order_id} verified canceled or expired with zero fills.",
+                    "kraken_reconciliation", self._now(),
+                ),
+            )
+
+    def record_live_order_check(self, result: dict):
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO live_order_checks (
+                    client_order_id, order_id, exchange_status, filled,
+                    verified, reason, checked_at, fills_verified,
+                    fill_count, fill_amount, base_balance, position_covered,
+                    balance_delta, movement_consistent
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    result["client_order_id"], result["order_id"] or "",
+                    result["exchange_status"], result["filled"],
+                    int(result["verified"]), result["reason"], self._now(),
+                    int(result["fills_verified"]), result["fill_count"],
+                    result["fill_amount"], result["base_balance"],
+                    int(result["position_covered"]),
+                    result["balance_delta"], int(result["movement_consistent"]),
+                ),
+            )
+
+    def latest_live_order_checks(self):
+        with self._connect() as conn:
+            return conn.execute(
+                """
+                SELECT checks.* FROM live_order_checks AS checks
+                JOIN (
+                    SELECT client_order_id, MAX(id) AS latest_id
+                    FROM live_order_checks GROUP BY client_order_id
+                ) AS latest ON latest.latest_id = checks.id
+                ORDER BY checks.checked_at DESC, checks.id DESC
+                """
+            ).fetchall()
+
     @staticmethod
     def _live_order_block_reason(conn, session_id, max_session_orders):
         rows = conn.execute(
@@ -852,7 +914,11 @@ class InvestmentLedger:
         ).fetchall()
         if any(row["status"] in {"pending", "uncertain"} for row in rows):
             return "Live orders are locked until an unresolved Kraken submission is reconciled."
-        if any(row["session_id"] != session_id for row in rows):
+        if any(
+            row["session_id"] != session_id
+            and row["status"] != "reconciled_no_fill"
+            for row in rows
+        ):
             return "Live orders are locked until prior-session orders are reconciled."
         if sum(row["session_id"] == session_id for row in rows) >= max_session_orders:
             return "Live orders are locked: session order limit reached."
@@ -1058,10 +1124,59 @@ class InvestmentLedger:
                     status TEXT NOT NULL,
                     order_id TEXT NOT NULL,
                     created_at TEXT NOT NULL,
-                    updated_at TEXT NOT NULL
+                    updated_at TEXT NOT NULL,
+                    base_balance_before REAL
                 )
                 """
             )
+            intent_columns = {
+                row["name"] for row in conn.execute(
+                    "PRAGMA table_info(live_order_intents)"
+                )
+            }
+            if "base_balance_before" not in intent_columns:
+                conn.execute(
+                    "ALTER TABLE live_order_intents ADD COLUMN base_balance_before REAL"
+                )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS live_order_checks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    client_order_id TEXT NOT NULL REFERENCES live_order_intents(client_order_id),
+                    order_id TEXT NOT NULL,
+                    exchange_status TEXT,
+                    filled REAL,
+                    verified INTEGER NOT NULL,
+                    reason TEXT NOT NULL,
+                    checked_at TEXT NOT NULL,
+                    fills_verified INTEGER NOT NULL DEFAULT 0,
+                    fill_count INTEGER NOT NULL DEFAULT 0,
+                    fill_amount REAL,
+                    base_balance REAL,
+                    position_covered INTEGER NOT NULL DEFAULT 0,
+                    balance_delta REAL,
+                    movement_consistent INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            check_columns = {
+                row["name"] for row in conn.execute(
+                    "PRAGMA table_info(live_order_checks)"
+                )
+            }
+            for name, declaration in {
+                "fills_verified": "INTEGER NOT NULL DEFAULT 0",
+                "fill_count": "INTEGER NOT NULL DEFAULT 0",
+                "fill_amount": "REAL",
+                "base_balance": "REAL",
+                "position_covered": "INTEGER NOT NULL DEFAULT 0",
+                "balance_delta": "REAL",
+                "movement_consistent": "INTEGER NOT NULL DEFAULT 0",
+            }.items():
+                if name not in check_columns:
+                    conn.execute(
+                        f"ALTER TABLE live_order_checks ADD COLUMN {name} {declaration}"
+                    )
 
     def _connect(self):
 

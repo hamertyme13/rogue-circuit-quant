@@ -148,6 +148,11 @@ class KrakenClient:
     def fetch_order(self, order_id: str, symbol: str):
         return self.exchange.fetch_order(order_id, symbol)
 
+    def fetch_order_trades(self, order_id: str, symbol: str, trade_ids: list):
+        return self.exchange.fetch_order_trades(
+            order_id, symbol, params={"trades": trade_ids}
+        )
+
     def fetch_open_orders(self, symbol: str | None = None):
         return self.exchange.fetch_open_orders(symbol)
 

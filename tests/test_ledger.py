@@ -219,3 +219,56 @@ def test_live_order_journal_survives_restart_and_mode_change(tmp_path):
     reopened.begin_live_order("session-a", "ca-2", "BTC/USD", "sell", 0.01, 2)
     reopened.update_live_order("ca-2", "observed", "kraken-order-2")
     assert "session order limit" in reopened.live_order_block_reason("session-a", 2)
+
+
+def test_existing_live_order_tables_gain_reconciliation_columns(tmp_path):
+    path = tmp_path / "ledger.sqlite3"
+    with sqlite3.connect(path) as conn:
+        conn.execute(
+            """CREATE TABLE live_order_intents (
+                client_order_id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+                symbol TEXT NOT NULL, side TEXT NOT NULL, quantity REAL NOT NULL,
+                status TEXT NOT NULL, order_id TEXT NOT NULL,
+                created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+            )"""
+        )
+        conn.execute(
+            """INSERT INTO live_order_intents VALUES (
+                'ca-old', 'session-old', 'BTC/USD', 'buy', 0.01,
+                'observed', 'kraken-old', '2026-01-01', '2026-01-01'
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE live_order_checks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                client_order_id TEXT NOT NULL, order_id TEXT NOT NULL,
+                exchange_status TEXT, filled REAL, verified INTEGER NOT NULL,
+                reason TEXT NOT NULL, checked_at TEXT NOT NULL
+            )"""
+        )
+
+    ledger = InvestmentLedger(path)
+    intent = ledger.live_order_intents()[0]
+    assert intent["client_order_id"] == "ca-old"
+    assert intent["base_balance_before"] is None
+    assert "prior-session" in ledger.live_order_block_reason("new-session", 2)
+    ledger.record_live_order_check({
+        "client_order_id": "ca-old", "order_id": "kraken-old",
+        "exchange_status": "closed", "filled": 0.01, "verified": True,
+        "reason": "Test", "fills_verified": True, "fill_count": 1,
+        "fill_amount": 0.01, "base_balance": 0.01,
+        "position_covered": True, "balance_delta": None,
+        "movement_consistent": False,
+    })
+    assert ledger.latest_live_order_checks()[0]["fills_verified"] == 1
+
+
+def test_zero_fill_resolution_preserves_session_attempt_cap(tmp_path):
+    ledger = InvestmentLedger(tmp_path / "ledger.sqlite3")
+    ledger.begin_live_order("session-a", "ca-1", "BTC/USD", "buy", 0.01, 2)
+    ledger.update_live_order("ca-1", "observed", "kraken-1")
+    ledger.resolve_zero_fill_live_order("ca-1", "kraken-1")
+    assert ledger.live_order_block_reason("session-b", 2) == ""
+    ledger.begin_live_order("session-a", "ca-2", "BTC/USD", "buy", 0.01, 2)
+    ledger.update_live_order("ca-2", "observed", "kraken-2")
+    assert "session order limit" in ledger.live_order_block_reason("session-a", 2)

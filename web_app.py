@@ -1,5 +1,6 @@
 import json
 import mimetypes
+from math import isfinite
 from dataclasses import asdict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -801,12 +802,197 @@ class WebCommandCenter:
 
     def _live_order_journal_status(self):
         rows = self.ledger.live_order_intents()
+        checks = self.ledger.latest_live_order_checks()
         return {
             "attempts": len(rows),
             "uncertain": sum(
                 row["status"] in {"pending", "uncertain"} for row in rows
             ),
-            "awaiting_reconciliation": bool(rows),
+            "awaiting_reconciliation": any(
+                row["status"] != "reconciled_no_fill" for row in rows
+            ),
+            "resolved_no_fill": sum(
+                row["status"] == "reconciled_no_fill" for row in rows
+            ),
+            "reviewable": [
+                {
+                    "client_order_id": row["client_order_id"],
+                    "symbol": row["symbol"],
+                    "status": row["status"],
+                }
+                for row in rows if row["status"] != "reconciled_no_fill"
+            ],
+            "latest_checks": [dict(check) for check in checks],
+        }
+
+    def resolve_canceled_live_order(self, payload):
+        client_order_id = str(payload.get("client_order_id") or "").strip()
+        if not client_order_id:
+            raise ValueError("Select a live order intent to review.")
+        with self.trading_lock:
+            intent = next(
+                (row for row in self.ledger.live_order_intents()
+                 if row["client_order_id"] == client_order_id),
+                None,
+            )
+            if intent is None or intent["status"] not in {"observed", "uncertain"}:
+                raise ValueError("No unresolved order with that client ID.")
+            order_id = intent["order_id"]
+            if not order_id:
+                raise ValueError("The order has no Kraken ID; manual review is required.")
+            try:
+                order = self.client.fetch_order(order_id, intent["symbol"])
+            except Exception as exc:
+                raise RuntimeError("Fresh Kraken order lookup failed; lock unchanged.") from exc
+            if not isinstance(order, dict):
+                raise RuntimeError("Kraken returned no order details; lock unchanged.")
+            amount = order.get("amount")
+            filled = order.get("filled")
+            client_id = order.get("clientOrderId")
+            if not (
+                order.get("id") == order_id
+                and order.get("symbol") == intent["symbol"]
+                and order.get("side") == intent["side"]
+                and (client_id is None or client_id == client_order_id)
+                and amount is not None
+                and isfinite(float(amount))
+                and abs(float(amount) - float(intent["quantity"])) < 1e-8
+                and order.get("status") in {"canceled", "expired"}
+                and filled is not None
+                and float(filled) == 0
+                and order.get("trades") == []
+            ):
+                raise RuntimeError(
+                    "Kraken has not proven a matching terminal zero-fill order; lock unchanged."
+                )
+            self.ledger.resolve_zero_fill_live_order(client_order_id, order_id)
+        state = self.state()
+        state["message"] = "Canceled zero-fill order reconciled; other live gates remain in force."
+        return state
+
+    def reconcile_live_orders(self):
+        """Inspect known Kraken orders without changing the live-order lock."""
+        results = []
+        for intent in self.ledger.live_order_intents():
+            result = {
+                "client_order_id": intent["client_order_id"],
+                "order_id": intent["order_id"],
+                "symbol": intent["symbol"],
+                "side": intent["side"],
+                "quantity": intent["quantity"],
+                "journal_status": intent["status"],
+                "verified": False,
+                "exchange_status": None,
+                "filled": None,
+                "fills_verified": False,
+                "fill_count": 0,
+                "fill_amount": None,
+                "base_balance": None,
+                "base_balance_before": intent["base_balance_before"],
+                "balance_delta": None,
+                "movement_consistent": False,
+                "position_covered": False,
+                "reason": "No Kraken order ID was recorded; manual review required.",
+            }
+            if intent["order_id"]:
+                try:
+                    order = self.client.fetch_order(
+                        intent["order_id"], intent["symbol"]
+                    )
+                    if not isinstance(order, dict):
+                        raise ValueError("Kraken returned no order details")
+                    result["exchange_status"] = order.get("status")
+                    result["filled"] = order.get("filled")
+                    amount = order.get("amount")
+                    matches = (
+                        str(order.get("id")) == intent["order_id"]
+                        and order.get("symbol") == intent["symbol"]
+                        and order.get("side") == intent["side"]
+                        and amount is not None
+                        and abs(float(amount) - float(intent["quantity"])) < 1e-8
+                        and order.get("status") in {"open", "closed", "canceled", "expired"}
+                        and order.get("filled") is not None
+                    )
+                    result["verified"] = bool(matches)
+                    result["reason"] = (
+                        "Exchange order identity and amount match; position reconciliation still required."
+                        if matches else "Exchange order details are incomplete or do not match the journal."
+                    )
+                    if matches:
+                        filled = float(order["filled"])
+                        order_trades = order.get("trades")
+                        trade_ids = [
+                            trade.get("id") if isinstance(trade, dict) else trade
+                            for trade in order_trades
+                        ] if isinstance(order_trades, list) else None
+                        if filled == 0 and trade_ids == []:
+                            result["fill_amount"] = 0.0
+                            result["fills_verified"] = True
+                        elif isinstance(trade_ids, list) and trade_ids:
+                            trades = self.client.fetch_order_trades(
+                                intent["order_id"], intent["symbol"], order_trades
+                            )
+                            if isinstance(trades, list) and len(trades) == len(trade_ids):
+                                seen = set()
+                                total = 0.0
+                                base_fee = 0.0
+                                fees_known = True
+                                normalized_asset = self.valuator._normalize_asset
+                                for trade in trades:
+                                    trade_id = trade.get("id")
+                                    if (not trade_id or trade_id in seen
+                                            or trade_id not in trade_ids
+                                            or trade.get("order") != intent["order_id"]
+                                            or trade.get("symbol") != intent["symbol"]
+                                            or trade.get("side") != intent["side"]
+                                            or float(trade.get("amount") or 0) <= 0):
+                                        break
+                                    seen.add(trade_id)
+                                    total += float(trade["amount"])
+                                    fee = trade.get("fee")
+                                    if not isinstance(fee, dict) or fee.get("cost") is None or not fee.get("currency"):
+                                        fees_known = False
+                                    elif normalized_asset(fee["currency"]) == intent["symbol"].split("/")[0]:
+                                        base_fee += float(fee["cost"])
+                                if len(seen) == len(trade_ids):
+                                    result["fill_count"] = len(trades)
+                                    result["fill_amount"] = total
+                                    result["fills_verified"] = abs(total - filled) < 1e-8
+                                    if not isfinite(total) or not isfinite(base_fee) or base_fee < 0:
+                                        result["fills_verified"] = False
+                        if result["fills_verified"] and filled > 0:
+                            balance = self.client.fetch_balance()
+                            base = intent["symbol"].split("/")[0]
+                            result["base_balance"] = self.valuator.asset_total(balance, base)
+                            result["position_covered"] = (
+                                intent["side"] == "buy"
+                                and result["base_balance"] + 1e-8 >= filled
+                            )
+                            if intent["base_balance_before"] is not None:
+                                result["balance_delta"] = (
+                                    result["base_balance"] - intent["base_balance_before"]
+                                )
+                                if fees_known:
+                                    expected = (
+                                        filled - base_fee if intent["side"] == "buy"
+                                        else -filled - base_fee
+                                    )
+                                    result["movement_consistent"] = (
+                                        abs(result["balance_delta"] - expected) < 1e-8
+                                    )
+                        result["reason"] = (
+                            "Order and fills match; balance movement is advisory, not position ownership."
+                            if result["fills_verified"] else
+                            "Order matches, but fills are missing or inconsistent."
+                        )
+                except Exception:
+                    result["reason"] = "Kraken order, fill, or balance lookup failed; manual review required."
+            results.append(result)
+            self.ledger.record_live_order_check(result)
+        return {
+            "orders": results,
+            "live_locked": bool(results),
+            "message": "Read-only check complete. Live-order locks were not changed.",
         }
 
     def run_one_cycle(self):
@@ -1851,6 +2037,10 @@ class RogueCircuitRequestHandler(BaseHTTPRequestHandler):
                 data = APP_STATE.store_credentials(payload)
             elif parsed.path == "/api/kraken/check":
                 data = APP_STATE.check_kraken_connection()
+            elif parsed.path == "/api/kraken/reconcile-orders":
+                data = APP_STATE.reconcile_live_orders()
+            elif parsed.path == "/api/kraken/resolve-canceled-order":
+                data = APP_STATE.resolve_canceled_live_order(payload)
             elif parsed.path == "/api/kraken/use-target":
                 data = APP_STATE.use_target_symbol()
             elif parsed.path == "/api/markets/scan":

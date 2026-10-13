@@ -311,6 +311,9 @@ def test_live_order_boundary_caps_and_counts_attempts(monkeypatch, tmp_path):
                 raise RuntimeError("Kraken rejected dry run")
             return {"result": {"descr": {"order": "validated"}}}
 
+        def fetch_balance(self):
+            return {"total": {"XXBT": 0.25}}
+
         def create_market_order(self, symbol, side, amount, client_order_id):
             self.sent.append((symbol, side, amount))
             raise TimeoutError("ambiguous submission")
@@ -344,6 +347,7 @@ def test_live_order_boundary_caps_and_counts_attempts(monkeypatch, tmp_path):
     assert len(client.sent) == 1
     assert len(client.validated) == 2
     assert trader.live_order_journal.live_order_intents()[0]["status"] == "uncertain"
+    assert trader.live_order_journal.live_order_intents()[0]["base_balance_before"] == 0.25
 
     with pytest.raises(RuntimeError, match="reconcile"):
         trader._place_live_order("BTC/USD", "buy", 0.05, "id-3")
@@ -357,6 +361,131 @@ def test_live_order_boundary_caps_and_counts_attempts(monkeypatch, tmp_path):
         restarted._place_live_order("BTC/USD", "buy", 0.05, "id-restart")
     assert len(client.sent) == 1
 
+
+def test_missing_balance_blocks_live_submission_before_intent(monkeypatch, tmp_path):
+    class Client:
+        def fetch_ticker(self, symbol):
+            return {"ask": 100}
+
+        def fetch_open_orders(self, symbol):
+            return []
+
+        def validate_market_order(self, symbol, side, amount):
+            return {"result": {"descr": {"order": "validated"}}}
+
+        def fetch_balance(self):
+            raise TimeoutError("Kraken balance unavailable")
+
+        def create_market_order(self, *args, **kwargs):
+            raise AssertionError("A balance failure must prevent submission.")
+
+    monkeypatch.setattr(trader_module, "ALLOW_LIVE_TRADING", True)
+    trader = AutomatedKrakenTrader(client=Client())
+    trader.live_order_journal = InvestmentLedger(tmp_path / "ledger.sqlite3")
+    trader.set_execution_mode("limited_live")
+    trader.live_symbol_allowlist = {"BTC/USD"}
+
+    with pytest.raises(TimeoutError, match="balance unavailable"):
+        trader._place_live_order("BTC/USD", "buy", 0.05, "ca-no-balance")
+    assert trader.live_order_journal.live_order_intents() == []
+    assert trader.live_order_attempts == 0
+
+
+@pytest.mark.parametrize(
+    "status,filled,client_id,expected_observed",
+    [
+        ("closed", 0.05, "ca-fill", True),
+        ("open", 0.01, "ca-fill", False),
+        ("closed", 0.01, "ca-fill", False),
+        ("closed", 0.05, "other-id", False),
+    ],
+)
+def test_live_submission_requires_fresh_matching_full_fill(
+    monkeypatch, tmp_path, status, filled, client_id, expected_observed,
+):
+    class Client:
+        lookups = 0
+        submissions = 0
+
+        def fetch_ticker(self, symbol):
+            return {"ask": 100}
+
+        def fetch_open_orders(self, symbol):
+            return []
+
+        def validate_market_order(self, symbol, side, amount):
+            return {"result": {"descr": {"order": "validated"}}}
+
+        def fetch_balance(self):
+            return {"total": {"BTC": 0}}
+
+        def create_market_order(self, *args, **kwargs):
+            self.submissions += 1
+            return {"id": "kraken-1", "status": "closed", "filled": 0.05}
+
+        def fetch_order(self, order_id, symbol):
+            self.lookups += 1
+            return {
+                "id": order_id, "symbol": symbol, "side": "buy",
+                "clientOrderId": client_id, "amount": 0.05,
+                "status": status, "filled": filled,
+            }
+
+    monkeypatch.setattr(trader_module, "ALLOW_LIVE_TRADING", True)
+    client = Client()
+    trader = AutomatedKrakenTrader(client=client)
+    trader.live_order_journal = InvestmentLedger(tmp_path / "ledger.sqlite3")
+    trader.set_execution_mode("limited_live")
+    trader.live_symbol_allowlist = {"BTC/USD"}
+
+    if expected_observed:
+        order = trader._place_live_order("BTC/USD", "buy", 0.05, "ca-fill")
+        assert order["filled"] == 0.05
+    else:
+        with pytest.raises(RuntimeError, match="reconcile before retrying"):
+            trader._place_live_order("BTC/USD", "buy", 0.05, "ca-fill")
+    assert client.submissions == 1
+    assert client.lookups == 1
+    assert trader.live_order_journal.live_order_intents()[0]["status"] == (
+        "observed" if expected_observed else "uncertain"
+    )
+    if not expected_observed:
+        assert trader.live_submission_uncertain is True
+        with pytest.raises(RuntimeError, match="reconcile"):
+            trader._place_live_order("BTC/USD", "buy", 0.05, "ca-next")
+        assert client.submissions == 1
+
+
+def test_live_submission_rejects_client_id_without_exchange_id(monkeypatch, tmp_path):
+    class Client:
+        def fetch_ticker(self, symbol):
+            return {"ask": 100}
+
+        def fetch_open_orders(self, symbol):
+            return []
+
+        def validate_market_order(self, symbol, side, amount):
+            return {"result": {"descr": {"order": "validated"}}}
+
+        def fetch_balance(self):
+            return {"total": {"BTC": 0}}
+
+        def create_market_order(self, *args, **kwargs):
+            return {"clientOrderId": "ca-only", "status": "closed", "filled": 0.05}
+
+        def fetch_order(self, *args, **kwargs):
+            raise AssertionError("A client ID is not a Kraken exchange order ID.")
+
+    monkeypatch.setattr(trader_module, "ALLOW_LIVE_TRADING", True)
+    trader = AutomatedKrakenTrader(client=Client())
+    trader.live_order_journal = InvestmentLedger(tmp_path / "ledger.sqlite3")
+    trader.set_execution_mode("limited_live")
+    trader.live_symbol_allowlist = {"BTC/USD"}
+    with pytest.raises(RuntimeError, match="no exchange ID"):
+        trader._place_live_order("BTC/USD", "buy", 0.05, "ca-only")
+    row = trader.live_order_journal.live_order_intents()[0]
+    assert row["status"] == "uncertain"
+    assert row["order_id"] == ""
 
 def test_emergency_stop_after_live_dry_run_prevents_submission(monkeypatch):
     class Client:
@@ -391,6 +520,9 @@ def test_incomplete_live_order_response_stays_uncertain(monkeypatch, tmp_path):
 
         def validate_market_order(self, symbol, side, amount):
             return {"result": {"descr": {"order": "validated"}}}
+
+        def fetch_balance(self):
+            return {"total": {"BTC": 0}}
 
         def create_market_order(self, *args, **kwargs):
             return {"status": "open"}

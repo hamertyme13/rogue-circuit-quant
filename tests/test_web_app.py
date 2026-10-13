@@ -34,7 +34,215 @@ def test_live_readiness_blocks_prior_session_order_intent(tmp_path):
         "attempts": 1,
         "uncertain": 0,
         "awaiting_reconciliation": True,
+        "resolved_no_fill": 0,
+        "reviewable": [{
+            "client_order_id": "ca-existing",
+            "symbol": "BTC/USD",
+            "status": "observed",
+        }],
+        "latest_checks": [],
     }
+
+
+def test_explicit_zero_fill_resolution_requires_fresh_terminal_match(tmp_path):
+    center = WebCommandCenter(
+        tmp_path / "ledger.sqlite3", tmp_path / "vault.json", tmp_path / "vault.key",
+    )
+    center.ledger.begin_live_order("old-session", "ca-1", "BTC/USD", "buy", 0.01, 2)
+    center.ledger.update_live_order("ca-1", "uncertain", "kraken-1")
+
+    class Client:
+        calls = 0
+        status = "open"
+        filled = 0
+        client_id = "ca-1"
+        trades = []
+
+        def fetch_order(self, order_id, symbol):
+            self.calls += 1
+            return {
+                "id": order_id, "clientOrderId": self.client_id,
+                "symbol": symbol, "side": "buy", "amount": 0.01,
+                "status": self.status, "filled": self.filled,
+                "trades": self.trades,
+            }
+
+    center.client = Client()
+    payload = {"client_order_id": "ca-1"}
+    for status, filled, client_id, trades in [
+        ("open", 0, "ca-1", []),
+        ("canceled", 0.001, "ca-1", ["trade-1"]),
+        ("canceled", 0, "other-client", []),
+        ("canceled", 0, "ca-1", ["trade-1"]),
+    ]:
+        center.client.status = status
+        center.client.filled = filled
+        center.client.client_id = client_id
+        center.client.trades = trades
+        with pytest.raises(RuntimeError, match="lock unchanged"):
+            center.resolve_canceled_live_order(payload)
+        assert center.ledger.live_order_intents()[0]["status"] == "uncertain"
+
+    center.client.trades = []
+    result = center.resolve_canceled_live_order(payload)
+    assert center.client.calls == 5
+    assert result["execution_safety"]["live_order_journal"]["resolved_no_fill"] == 1
+    assert result["execution_safety"]["live_order_journal"]["awaiting_reconciliation"] is False
+    assert center.ledger.live_order_intents()[0]["status"] == "reconciled_no_fill"
+    assert center.ledger.audit_log()[0]["action"] == "live_order_zero_fill_reconciled"
+    assert center.ledger.live_order_block_reason("new-session", 2) == ""
+    assert result["live_readiness"]["ready"] is False
+    with pytest.raises(ValueError, match="No unresolved order"):
+        center.resolve_canceled_live_order(payload)
+
+
+def test_zero_fill_resolution_rejects_missing_id_and_lookup_error(tmp_path):
+    center = WebCommandCenter(
+        tmp_path / "ledger.sqlite3", tmp_path / "vault.json", tmp_path / "vault.key",
+    )
+    center.ledger.begin_live_order("old-session", "ca-1", "BTC/USD", "buy", 0.01, 2)
+    center.ledger.update_live_order("ca-1", "uncertain")
+    with pytest.raises(ValueError, match="no Kraken ID"):
+        center.resolve_canceled_live_order({"client_order_id": "ca-1"})
+    assert center.ledger.live_order_block_reason("new-session", 2)
+
+
+def test_read_only_reconciliation_preserves_live_lock(tmp_path):
+    center = WebCommandCenter(
+        tmp_path / "ledger.sqlite3", tmp_path / "vault.json", tmp_path / "vault.key",
+    )
+    center.ledger.begin_live_order("old-session", "ca-1", "BTC/USD", "buy", 0.01, 2)
+    center.ledger.update_live_order("ca-1", "observed", "kraken-1")
+
+    class Client:
+        def fetch_order(self, order_id, symbol):
+            assert (order_id, symbol) == ("kraken-1", "BTC/USD")
+            return {"id": order_id, "symbol": symbol, "side": "buy", "amount": 0.01,
+                    "status": "closed", "filled": 0.01}
+
+    center.client = Client()
+    report = center.reconcile_live_orders()
+    assert report["orders"][0]["verified"] is True
+    assert report["orders"][0]["filled"] == 0.01
+    assert report["live_locked"] is True
+    assert center.ledger.live_order_intents()[0]["status"] == "observed"
+    assert center.ledger.live_order_block_reason("new-session", 2)
+    checks = center.state()["execution_safety"]["live_order_journal"]["latest_checks"]
+    assert len(checks) == 1
+    assert checks[0]["verified"] == 1
+    assert checks[0]["exchange_status"] == "closed"
+    reopened = WebCommandCenter(
+        tmp_path / "ledger.sqlite3", tmp_path / "vault.json", tmp_path / "vault.key",
+    )
+    assert reopened.state()["execution_safety"]["live_order_journal"]["latest_checks"] == checks
+    assert reopened.ledger.live_order_block_reason("new-session", 2)
+
+
+def test_reconciliation_keeps_unknown_and_mismatched_orders_unverified(tmp_path):
+    center = WebCommandCenter(
+        tmp_path / "ledger.sqlite3", tmp_path / "vault.json", tmp_path / "vault.key",
+    )
+    center.ledger.begin_live_order("old-session", "ca-1", "BTC/USD", "buy", 0.01, 2)
+    assert center.reconcile_live_orders()["orders"][0]["verified"] is False
+    center.ledger.update_live_order("ca-1", "observed", "kraken-1")
+
+    class Client:
+        def fetch_order(self, order_id, symbol):
+            return {"id": order_id, "symbol": symbol, "side": "sell", "amount": 0.01,
+                    "status": "closed", "filled": 0.01}
+
+    center.client = Client()
+    assert center.reconcile_live_orders()["orders"][0]["verified"] is False
+    assert center.ledger.live_order_block_reason("new-session", 2)
+
+    def failed_lookup(order_id, symbol):
+        raise RuntimeError("private Kraken details")
+
+    center.client.fetch_order = failed_lookup
+    report = center.reconcile_live_orders()
+    assert report["orders"][0]["verified"] is False
+    assert "private Kraken details" not in report["orders"][0]["reason"]
+    checks = center.ledger.latest_live_order_checks()
+    assert len(checks) == 1
+    assert checks[0]["verified"] == 0
+    assert "private Kraken details" not in checks[0]["reason"]
+    with center.ledger._connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM live_order_checks").fetchone()[0] == 3
+
+
+def test_reconciliation_verifies_order_linked_fills_and_balance_coverage(tmp_path):
+    center = WebCommandCenter(
+        tmp_path / "ledger.sqlite3", tmp_path / "vault.json", tmp_path / "vault.key",
+    )
+    center.ledger.begin_live_order(
+        "old-session", "ca-1", "BTC/USD", "buy", 0.01, 2,
+        base_balance_before=0.01,
+    )
+    center.ledger.update_live_order("ca-1", "observed", "kraken-1")
+
+    class Client:
+        balance = 0.02
+        trades = [
+            {"id": "trade-1", "order": "kraken-1", "symbol": "BTC/USD",
+             "side": "buy", "amount": 0.004,
+             "fee": {"currency": "USD", "cost": 0.01}},
+            {"id": "trade-2", "order": "kraken-1", "symbol": "BTC/USD",
+             "side": "buy", "amount": 0.006,
+             "fee": {"currency": "USD", "cost": 0.01}},
+        ]
+
+        def fetch_order(self, order_id, symbol):
+            return {"id": order_id, "symbol": symbol, "side": "buy", "amount": 0.01,
+                    "status": "closed", "filled": 0.01,
+                    "trades": [{"id": "trade-1"}, {"id": "trade-2"}]}
+
+        def fetch_order_trades(self, order_id, symbol, trade_ids):
+            assert trade_ids == [{"id": "trade-1"}, {"id": "trade-2"}]
+            return self.trades
+
+        def fetch_balance(self):
+            return {"total": {"XXBT": self.balance, "USD": 10}}
+
+    center.client = Client()
+    report = center.reconcile_live_orders()["orders"][0]
+    assert report["verified"] is True
+    assert report["fills_verified"] is True
+    assert report["fill_amount"] == pytest.approx(0.01)
+    assert report["position_covered"] is True
+    assert report["base_balance_before"] == 0.01
+    assert report["balance_delta"] == pytest.approx(0.01)
+    assert report["movement_consistent"] is True
+    assert center.ledger.latest_live_order_checks()[0]["fills_verified"] == 1
+    assert center.ledger.live_order_block_reason("new-session", 2)
+
+    center.client.balance = 0.002
+    report = center.reconcile_live_orders()["orders"][0]
+    assert report["fills_verified"] is True
+    assert report["position_covered"] is False
+    assert report["movement_consistent"] is False
+
+    center.client.trades = [center.client.trades[0], center.client.trades[0]]
+    report = center.reconcile_live_orders()["orders"][0]
+    assert report["fills_verified"] is False
+    assert report["position_covered"] is False
+
+    center.client.trades = [
+        {**trade, "fee": {"currency": "BTC", "cost": 0.0001}}
+        for trade in Client.trades
+    ]
+    center.client.balance = 0.0198
+    report = center.reconcile_live_orders()["orders"][0]
+    assert report["fills_verified"] is True
+    assert report["movement_consistent"] is True
+
+    center.client.trades = [
+        {key: value for key, value in trade.items() if key != "fee"}
+        for trade in Client.trades
+    ]
+    center.client.balance = 0.02
+    report = center.reconcile_live_orders()["orders"][0]
+    assert report["fills_verified"] is True
+    assert report["movement_consistent"] is False
 
 
 def test_web_command_center_tracks_browser_ledger_state(tmp_path):

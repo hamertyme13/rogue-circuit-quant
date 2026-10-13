@@ -209,8 +209,26 @@ function renderExecutionSafety(safety, readiness) {
   document.getElementById("permission-status").textContent = permissions.message || "Not checked";
   const journal = safety.live_order_journal || {};
   document.getElementById("live-order-journal-detail").textContent = journal.attempts
-    ? `${journal.attempts} live order attempt(s) recorded; ${journal.uncertain || 0} unresolved submission(s). Prior sessions require reconciliation before another live session.`
+    ? `${journal.attempts} live order attempt(s); ${journal.uncertain || 0} pending or uncertain; ${journal.resolved_no_fill || 0} resolved with no fill.`
     : "No live order attempts recorded.";
+  const reviewSelect = document.getElementById("review-live-order");
+  const selectedOrder = reviewSelect.value;
+  const reviewable = journal.reviewable || [];
+  reviewSelect.replaceChildren();
+  reviewable.forEach((order) => {
+    const option = document.createElement("option");
+    option.value = order.client_order_id;
+    option.textContent = `${order.symbol} | ${order.client_order_id} | ${order.status}`;
+    reviewSelect.appendChild(option);
+  });
+  if (reviewable.some((order) => order.client_order_id === selectedOrder)) {
+    reviewSelect.value = selectedOrder;
+  }
+  document.getElementById("resolve-canceled-order-button").disabled = !reviewable.length;
+  const checks = journal.latest_checks || [];
+  document.getElementById("live-order-check-detail").textContent = checks.length
+    ? checks.map((check) => `${check.client_order_id}: ${check.exchange_status || "unknown"}, filled ${check.filled ?? "unknown"}, fills ${check.fills_verified ? "matched" : "unverified"}, balance ${check.base_balance ?? "unavailable"}, movement ${check.balance_delta ?? "no baseline"} (${check.movement_consistent ? "consistent" : "unconfirmed"}); ${check.reason} (checked ${shortDate(check.checked_at)})`).join(" | ")
+    : "No order check run yet.";
   document.getElementById("automation-status").textContent = safety.mode === "shadow"
     ? "Shadow mode"
     : safety.mode === "limited_live"
@@ -608,6 +626,18 @@ function bindActions() {
   bindAction("save-schedule-button", "Saving", () => post("/api/schedule/daily-paper", dailySchedulePayload()));
   bindAction("save-credentials-button", "Encrypting", saveCredentials);
   bindAction("check-kraken-button", "Checking", () => post("/api/kraken/check"));
+  bindAction("check-live-orders-button", "Checking", async () => {
+    const result = await request("/api/kraken/reconcile-orders", { method: "POST", body: "{}" });
+    document.getElementById("live-order-check-detail").textContent = result.orders.length
+      ? result.orders.map((order) => `${order.symbol} ${order.side}: ${order.exchange_status || "unknown"}, filled ${order.filled ?? "unknown"}, fills ${order.fills_verified ? "matched" : "unverified"}, balance ${order.base_balance ?? "unavailable"}, movement ${order.balance_delta ?? "no baseline"} (${order.movement_consistent ? "consistent" : "unconfirmed"}); ${order.reason}`).join(" | ")
+      : "No live order attempts to check.";
+    setStatus(result.message, "success");
+  });
+  bindAction("resolve-canceled-order-button", "Reviewing", () => {
+    const clientOrderId = document.getElementById("review-live-order").value;
+    if (!clientOrderId || !window.confirm("Check Kraken now and resolve this order only if it is canceled or expired with zero fills?")) return;
+    return post("/api/kraken/resolve-canceled-order", { client_order_id: clientOrderId });
+  });
   bindAction("use-target-button", "Switching", () => post("/api/kraken/use-target"));
   bindAction("scan-markets-button", "Analyzing", () => post("/api/markets/scan", scanPayload()));
   bindAction("save-mode-button", "Applying", () => post("/api/trading/mode", modePayload()));

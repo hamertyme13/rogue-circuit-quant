@@ -1,4 +1,5 @@
 import time
+from math import isfinite
 from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
@@ -7,6 +8,7 @@ import pandas as pd
 from rich.console import Console
 
 from ai.strategy_analysis import StrategyAnalyst, StrategyDecision
+from accounting.valuation import KrakenBalanceValuator
 from config import (
     ALLOW_LIVE_TRADING,
     LIMITED_LIVE_MAX_ORDER_NOTIONAL,
@@ -810,11 +812,16 @@ class AutomatedKrakenTrader:
         self.client.validate_market_order(symbol, side, quantity)
         if self.kill_switch.active():
             raise RuntimeError("Live order blocked: emergency stop is active.")
+        base_balance_before = KrakenBalanceValuator.asset_total(
+            self.client.fetch_balance(), symbol.split("/")[0]
+        )
+        if self.kill_switch.active():
+            raise RuntimeError("Live order blocked: emergency stop is active.")
         if self.live_order_journal is None:
             raise RuntimeError("Live order blocked: persistent journal is unavailable.")
         self.live_order_journal.begin_live_order(
             self.live_session_id, client_order_id, symbol, side, quantity,
-            LIMITED_LIVE_MAX_SESSION_ORDERS,
+            LIMITED_LIVE_MAX_SESSION_ORDERS, base_balance_before,
         )
 
         # Count before submission so an ambiguous network failure cannot retry automatically.
@@ -828,13 +835,30 @@ class AutomatedKrakenTrader:
                 quantity,
                 client_order_id=client_order_id,
             )
-            order_id = self._order_id(order)
-            status = self._order_status(order)
-            if order_id and status not in {"closed", "filled"}:
-                order = self.client.fetch_order(order_id, symbol)
-            if not order_id or not self._order_status(order):
+            order_id = str(order.get("id") or "") if isinstance(order, dict) else ""
+            if not order_id:
                 raise RuntimeError(
-                    "Kraken order response is incomplete; reconcile before retrying."
+                    "Kraken order response has no exchange ID; reconcile before retrying."
+                )
+            order = self.client.fetch_order(order_id, symbol)
+            filled = self._filled_quantity(order)
+            amount = order.get("amount") if isinstance(order, dict) else None
+            client_id = order.get("clientOrderId") if isinstance(order, dict) else None
+            if not (
+                isinstance(order, dict)
+                and order.get("id") == order_id
+                and order.get("symbol") == symbol
+                and order.get("side") == side
+                and (client_id is None or client_id == client_order_id)
+                and order.get("status") == "closed"
+                and amount is not None
+                and isfinite(float(amount))
+                and abs(float(amount) - quantity) < 1e-8
+                and isfinite(filled)
+                and abs(filled - quantity) < 1e-8
+            ):
+                raise RuntimeError(
+                    "Kraken order is open, partial, or inconsistent; reconcile before retrying."
                 )
         except Exception:
             self.live_submission_uncertain = True

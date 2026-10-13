@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+from math import isfinite
 
 
 USD_ASSETS = {
@@ -31,6 +32,20 @@ class KrakenBalanceValuator:
     def __init__(self, client):
 
         self.client = client
+
+    @staticmethod
+    def asset_total(balance: dict, asset: str) -> float:
+        totals = balance.get("total") if isinstance(balance, dict) else None
+        if not isinstance(totals, dict):
+            raise ValueError("Kraken balance response has no totals.")
+        target = ASSET_ALIASES.get(asset.upper(), asset.upper())
+        amount = sum(
+            float(value or 0) for name, value in totals.items()
+            if ASSET_ALIASES.get(name.upper(), name.upper()) == target
+        )
+        if not isfinite(amount) or amount < 0:
+            raise ValueError("Kraken balance contains an invalid asset amount.")
+        return amount
 
     def snapshot(self) -> BalanceValuation:
 
