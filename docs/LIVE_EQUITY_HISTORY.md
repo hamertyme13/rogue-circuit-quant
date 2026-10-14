@@ -1,0 +1,30 @@
+# Kraken Equity History
+
+The Trading Stage has an explicit **Check Kraken Equity** action. It reads the
+account balance, prices non-USD holdings with fresh Kraken USD bids, then reads
+the Kraken spot ledger over a bounded window. No order is submitted and no
+background polling is started. The API key needs **Data - Query ledger entries**
+in addition to the existing Limited Live read/trade permissions. Kraken's
+ledger endpoint returns up to 50 entries per page and supports cursor paging;
+the client rejects errors, repeated IDs/cursors, and windows exceeding its
+20-page safety bound.
+
+Only USD/ZUSD deposits and withdrawals are treated as external cash flows.
+Trade entries are not external flows. Transfers, adjustments, staking entries,
+non-USD deposits/withdrawals, malformed values, and missing previously seen
+flows block the entire checkpoint transaction. Exchange flow IDs are unique and
+immutable across repeated checks. These records do not use the manual deposit
+tracker, paper portfolio, or ordinary portfolio chart snapshots.
+
+After two successful checkpoints, the app can display an **observed**
+cash-flow-adjusted change: latest equity minus first equity minus external USD
+flows between those observations. This is not a return percentage, a daily-loss
+limit, a tax calculation, or an authoritative drawdown series. Snapshot and
+ledger requests are not atomic, and additional coverage/continuity checks are
+needed before this history may inform a live risk decision. The `risk_authoritative`
+field remains false, and Limited Live remains locked even after successful
+checks. Do not add the ledger permission or enable live orders merely to test
+this feature.
+
+Reference: [Kraken Get Ledgers Info](https://docs.kraken.com/api-reference/account-data/get-ledgers-info)
+and [Kraken Get API Key Info permissions](https://docs.kraken.com/api/docs/rest-api/get-api-key-info).

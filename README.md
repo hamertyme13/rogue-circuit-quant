@@ -151,6 +151,8 @@ baselines are not yet available, so the live risk gate blocks every order even
 if the configuration flag is enabled. Do not treat this as authorization to
 enable or test real orders. See `docs/LIVE_PORTFOLIO_RISK.md` for the remaining
 prerequisite and accounting rules.
+The separate, explicit Kraken equity-history check is described in
+`docs/LIVE_EQUITY_HISTORY.md`; its observed change is not yet a live risk metric.
 
 Opportunity alerts mean a symbol passed the configured signal and backtest
 filters. They are not profit guarantees.

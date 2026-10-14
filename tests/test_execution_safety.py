@@ -30,6 +30,7 @@ def test_permission_check_requires_trading_and_forbids_withdrawals():
         "query-funds",
         "query-open-trades",
         "query-closed-trades",
+        "query-ledger",
         "modify-trades",
         "close-trades",
     ]

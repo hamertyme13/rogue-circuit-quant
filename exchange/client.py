@@ -156,5 +156,41 @@ class KrakenClient:
     def fetch_open_orders(self, symbol: str | None = None):
         return self.exchange.fetch_open_orders(symbol)
 
+    def fetch_ledger_entries(self, start: int, end: int, max_pages: int = 20) -> list[dict]:
+        """Read a complete bounded Kraken ledger window or fail without partial data."""
+        if not isinstance(start, int) or not isinstance(end, int) or start >= end:
+            raise ValueError("Invalid Kraken ledger time window.")
+        if not isinstance(max_pages, int) or max_pages < 1:
+            raise ValueError("Invalid Kraken ledger page limit.")
+        entries = []
+        seen_ids = set()
+        seen_cursors = set()
+        cursor = None
+        for _ in range(max_pages):
+            params = {"start": start, "end": end, "type": "all", "with_cursor": True}
+            if cursor:
+                params["cursor"] = cursor
+            payload = self.exchange.request("Ledgers", "private", "POST", params)
+            if not isinstance(payload, dict) or payload.get("error"):
+                raise RuntimeError("Kraken ledger request failed.")
+            result = payload.get("result")
+            if not isinstance(result, dict) or not isinstance(result.get("ledger"), dict):
+                raise RuntimeError("Kraken ledger response is incomplete.")
+            for ledger_id, row in result["ledger"].items():
+                if not ledger_id or ledger_id in seen_ids or not isinstance(row, dict):
+                    raise RuntimeError("Kraken ledger pagination is inconsistent.")
+                seen_ids.add(ledger_id)
+                entries.append({"id": ledger_id, **row})
+            page_cursor = result.get("cursor") or {}
+            if not isinstance(page_cursor, dict):
+                raise RuntimeError("Kraken ledger cursor is invalid.")
+            cursor = page_cursor.get("next")
+            if not cursor:
+                return entries
+            if not isinstance(cursor, str) or cursor in seen_cursors:
+                raise RuntimeError("Kraken ledger pagination is inconsistent.")
+            seen_cursors.add(cursor)
+        raise RuntimeError("Kraken ledger page limit reached; history is incomplete.")
+
     def cancel_all_orders(self, symbol: str | None = None):
         return self.exchange.cancel_all_orders(symbol)

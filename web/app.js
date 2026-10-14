@@ -71,7 +71,7 @@ function render(state) {
   renderMetrics(state.summary);
   renderService(state);
   renderSystem(state);
-  renderExecutionSafety(state.execution_safety, state.live_readiness, state.live_execution_telemetry || [], state.live_risk_decisions || []);
+  renderExecutionSafety(state.execution_safety, state.live_readiness, state.live_execution_telemetry || [], state.live_risk_decisions || [], state.live_equity_history || {});
   renderDailySchedule(state.daily_schedule || {});
   renderPaperRuntime(state.paper_runtime || {});
   document.getElementById("bot-symbols").textContent = state.service.symbols.join(", ");
@@ -201,7 +201,7 @@ function renderWorkflow(state) {
     : "No ranking yet";
 }
 
-function renderExecutionSafety(safety, readiness, telemetry, riskDecisions) {
+function renderExecutionSafety(safety, readiness, telemetry, riskDecisions, equityHistory) {
   const permissions = safety.permissions || {};
   const modeSelect = document.getElementById("execution-mode");
   modeSelect.value = safety.mode || "paper";
@@ -238,6 +238,10 @@ function renderExecutionSafety(safety, readiness, telemetry, riskDecisions) {
   document.getElementById("live-risk-decision-detail").textContent = latestRisk
     ? `${latestRisk.symbol} ${latestRisk.side.toUpperCase()} | ${latestRisk.allowed ? "Allowed" : "Blocked"} | Requested ${money(latestRisk.requested_notional)} | ${latestRisk.reasons.length ? latestRisk.reasons.join(" ") : "All recorded risk limits passed."}`
     : "No live risk decision recorded.";
+  const adjustedChange = equityHistory.cash_flow_adjusted_change_usd;
+  document.getElementById("live-equity-history-detail").textContent = equityHistory.check_count
+    ? `${equityHistory.check_count} Kraken equity check(s) | Latest ${money(equityHistory.latest_equity_usd)} | ${adjustedChange == null ? "Change unavailable" : `Observed cash-flow-adjusted change ${money(adjustedChange)}`} | Live risk locked`
+    : "No Kraken equity checks recorded.";
   document.getElementById("automation-status").textContent = safety.mode === "shadow"
     ? "Shadow mode"
     : safety.mode === "limited_live"
@@ -642,6 +646,7 @@ function bindActions() {
       : "No live order attempts to check.";
     setStatus(result.message, "success");
   });
+  bindAction("check-live-equity-button", "Checking", () => post("/api/kraken/check-equity-history"));
   bindAction("resolve-canceled-order-button", "Reviewing", () => {
     const clientOrderId = document.getElementById("review-live-order").value;
     if (!clientOrderId || !window.confirm("Check Kraken now and resolve this order only if it is canceled or expired with zero fills?")) return;

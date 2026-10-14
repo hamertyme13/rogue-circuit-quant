@@ -1185,6 +1185,130 @@ class InvestmentLedger:
                 "SELECT * FROM live_risk_decisions ORDER BY id DESC"
             ).fetchall()
 
+    def record_live_equity_check(
+        self, *, observed_at_ms: int, equity_usd: float, cash_usd: float,
+        coverage_start_ms: int, entries: list[dict],
+    ):
+        """Atomically store one read-only Kraken valuation and verified USD flows."""
+        if not (
+            isinstance(observed_at_ms, int) and observed_at_ms > 0
+            and isinstance(coverage_start_ms, int) and 0 < coverage_start_ms < observed_at_ms
+            and isfinite(equity_usd) and equity_usd > 0
+            and isfinite(cash_usd) and 0 <= cash_usd <= equity_usd + 1e-8
+            and isinstance(entries, list)
+        ):
+            raise ValueError("Invalid Kraken equity checkpoint.")
+        flows = []
+        seen = set()
+        for entry in entries:
+            ledger_id = str(entry.get("id") or "")
+            event_type = str(entry.get("type") or "").lower()
+            timestamp = float(entry["time"])
+            occurred_at_ms = round(timestamp * 1000)
+            if (
+                not ledger_id or ledger_id in seen or not isfinite(timestamp)
+                or occurred_at_ms < coverage_start_ms
+                or occurred_at_ms > observed_at_ms
+            ):
+                raise ValueError("Kraken ledger identity or timestamp is inconsistent.")
+            seen.add(ledger_id)
+            if event_type == "trade":
+                continue
+            if event_type not in {"deposit", "withdrawal"}:
+                raise ValueError("Kraken ledger contains an unsupported account flow.")
+            if str(entry.get("asset") or "").upper() not in {"USD", "ZUSD"}:
+                raise ValueError("Non-USD Kraken cash flow cannot be valued historically.")
+            amount = float(entry["amount"])
+            if not isfinite(amount) or (
+                event_type == "deposit" and amount <= 0
+            ) or (event_type == "withdrawal" and amount >= 0):
+                raise ValueError("Kraken cash flow amount is inconsistent.")
+            flows.append((ledger_id, event_type, occurred_at_ms, amount))
+
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            first = conn.execute(
+                "SELECT observed_at_ms FROM live_equity_checks ORDER BY id LIMIT 1"
+            ).fetchone()
+            latest = conn.execute(
+                "SELECT observed_at_ms FROM live_equity_checks ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            if latest is not None and observed_at_ms <= latest["observed_at_ms"]:
+                raise ValueError("Kraken equity checkpoints must advance in time.")
+            if first is not None and coverage_start_ms > first["observed_at_ms"]:
+                raise ValueError("Kraken ledger window does not cover the equity baseline.")
+            previously_seen = {
+                row["ledger_id"] for row in conn.execute(
+                    """
+                    SELECT ledger_id FROM live_external_flows
+                    WHERE occurred_at_ms BETWEEN ? AND ?
+                    """,
+                    (coverage_start_ms, observed_at_ms),
+                ).fetchall()
+            }
+            if not previously_seen.issubset(seen):
+                raise ValueError("Kraken ledger window omitted a recorded cash flow.")
+            for ledger_id, event_type, occurred_at_ms, amount in flows:
+                previous = conn.execute(
+                    "SELECT * FROM live_external_flows WHERE ledger_id = ?",
+                    (ledger_id,),
+                ).fetchone()
+                if previous is not None:
+                    if (
+                        previous["event_type"], previous["occurred_at_ms"],
+                        previous["amount_usd"],
+                    ) != (event_type, occurred_at_ms, amount):
+                        raise ValueError("Kraken ledger entry changed after recording.")
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO live_external_flows (
+                        ledger_id, event_type, occurred_at_ms, amount_usd
+                    ) VALUES (?, ?, ?, ?)
+                    """,
+                    (ledger_id, event_type, occurred_at_ms, amount),
+                )
+            conn.execute(
+                """
+                INSERT INTO live_equity_checks (
+                    observed_at_ms, equity_usd, cash_usd,
+                    coverage_start_ms, flow_count
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (observed_at_ms, equity_usd, cash_usd, coverage_start_ms, len(flows)),
+            )
+
+    def live_equity_history(self) -> dict:
+        with self._connect() as conn:
+            checks = conn.execute(
+                "SELECT * FROM live_equity_checks ORDER BY observed_at_ms"
+            ).fetchall()
+            flows = conn.execute(
+                "SELECT * FROM live_external_flows ORDER BY occurred_at_ms, ledger_id"
+            ).fetchall()
+        result = {
+            "check_count": len(checks),
+            "external_flow_count": len(flows),
+            "first_observed_at_ms": checks[0]["observed_at_ms"] if checks else None,
+            "latest_observed_at_ms": checks[-1]["observed_at_ms"] if checks else None,
+            "latest_equity_usd": checks[-1]["equity_usd"] if checks else None,
+            "net_external_flow_usd": None,
+            "cash_flow_adjusted_change_usd": None,
+            "risk_authoritative": False,
+        }
+        if len(checks) >= 2:
+            first_time = checks[0]["observed_at_ms"]
+            latest_time = checks[-1]["observed_at_ms"]
+            net_flow = sum(
+                row["amount_usd"] for row in flows
+                if first_time < row["occurred_at_ms"] <= latest_time
+            )
+            result["net_external_flow_usd"] = net_flow
+            result["cash_flow_adjusted_change_usd"] = (
+                checks[-1]["equity_usd"] - checks[0]["equity_usd"] - net_flow
+            )
+        return result
+
     def live_positions(self) -> list[dict]:
         with self._connect() as conn:
             rows = conn.execute(
@@ -1570,6 +1694,28 @@ class InvestmentLedger:
                     approved_notional REAL NOT NULL,
                     decision_json TEXT NOT NULL,
                     created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS live_external_flows (
+                    ledger_id TEXT PRIMARY KEY,
+                    event_type TEXT NOT NULL,
+                    occurred_at_ms INTEGER NOT NULL,
+                    amount_usd REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS live_equity_checks (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    observed_at_ms INTEGER NOT NULL UNIQUE,
+                    equity_usd REAL NOT NULL,
+                    cash_usd REAL NOT NULL,
+                    coverage_start_ms INTEGER NOT NULL,
+                    flow_count INTEGER NOT NULL
                 )
                 """
             )

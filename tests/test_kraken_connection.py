@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+import pytest
 
 from exchange.client import KrakenClient
 from live.trader import MarketOpportunity
@@ -36,6 +37,46 @@ def test_validate_market_order_sends_only_exchange_dry_run():
     client.market = lambda symbol: {"id": "XXBTZUSD"}
     client.amount_to_precision = lambda symbol, amount: "0.0002"
     assert client.validate_market_order("BTC/USD", "buy", 0.0002)["error"] == []
+
+
+def test_kraken_ledger_paginates_without_accepting_partial_history():
+    class Exchange:
+        def __init__(self):
+            self.calls = []
+
+        def request(self, path, api, method, params):
+            assert (path, api, method) == ("Ledgers", "private", "POST")
+            self.calls.append(params)
+            if len(self.calls) == 1:
+                return {"error": [], "result": {"ledger": {
+                    "L-1": {"type": "deposit", "asset": "ZUSD", "amount": "10", "time": 100},
+                }, "cursor": {"next": "page-2"}}}
+            return {"error": [], "result": {"ledger": {
+                "L-2": {"type": "trade", "asset": "ZUSD", "amount": "-1", "time": 101},
+            }, "cursor": {"next": None}}}
+
+    client = KrakenClient()
+    client.exchange = Exchange()
+    rows = client.fetch_ledger_entries(99, 102)
+    assert [row["id"] for row in rows] == ["L-1", "L-2"]
+    assert client.exchange.calls == [
+        {"start": 99, "end": 102, "type": "all", "with_cursor": True},
+        {"start": 99, "end": 102, "type": "all", "with_cursor": True, "cursor": "page-2"},
+    ]
+
+    client.exchange = Exchange()
+    with pytest.raises(RuntimeError, match="page limit"):
+        client.fetch_ledger_entries(99, 102, max_pages=1)
+
+    class RepeatingCursor:
+        def request(self, path, api, method, params):
+            return {"error": [], "result": {
+                "ledger": {}, "cursor": {"next": "same-page"},
+            }}
+
+    client.exchange = RepeatingCursor()
+    with pytest.raises(RuntimeError, match="pagination is inconsistent"):
+        client.fetch_ledger_entries(99, 102)
 
 
 class FakeKrakenClient:

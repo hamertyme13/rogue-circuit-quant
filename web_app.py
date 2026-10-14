@@ -223,6 +223,7 @@ class WebCommandCenter:
                     report.as_dict() for report in live_candidates
                 ],
                 "live_positions": self.ledger.live_positions(),
+                "live_equity_history": self.ledger.live_equity_history(),
                 "live_execution_telemetry": self.ledger.live_execution_telemetry(),
                 "live_risk_decisions": [
                     {
@@ -371,6 +372,34 @@ class WebCommandCenter:
             )
 
         return self.state()
+
+    def check_live_equity_history(self):
+        """Capture a read-only Kraken equity observation with a complete ledger window."""
+        self._assert_writable()
+        try:
+            balance = self.client.fetch_balance()
+            snapshot = self.trader.live_risk_engine.collect(
+                self.client, self.ledger, balance,
+            )
+            observed_at_ms = snapshot["observed_at_ms"]
+            first = self.ledger.live_equity_history()["first_observed_at_ms"]
+            start = max(1, (first // 1000 - 1) if first else (observed_at_ms // 1000 - 86_400))
+            entries = self.client.fetch_ledger_entries(start, observed_at_ms // 1000)
+        except Exception as exc:
+            raise RuntimeError(
+                "Kraken equity history check is unavailable; verify account access, "
+                "ledger permission, quotes, and open orders."
+            ) from exc
+        self.ledger.record_live_equity_check(
+            observed_at_ms=observed_at_ms,
+            equity_usd=snapshot["equity_usd"],
+            cash_usd=snapshot["cash_usd"],
+            coverage_start_ms=start * 1000,
+            entries=entries,
+        )
+        state = self.state()
+        state["message"] = "Kraken equity checkpoint recorded; live risk remains locked."
+        return state
 
     def check_kraken_connection(self):
 
@@ -2095,6 +2124,8 @@ class RogueCircuitRequestHandler(BaseHTTPRequestHandler):
                 data = APP_STATE.check_kraken_connection()
             elif parsed.path == "/api/kraken/reconcile-orders":
                 data = APP_STATE.reconcile_live_orders()
+            elif parsed.path == "/api/kraken/check-equity-history":
+                data = APP_STATE.check_live_equity_history()
             elif parsed.path == "/api/kraken/resolve-canceled-order":
                 data = APP_STATE.resolve_canceled_live_order(payload)
             elif parsed.path == "/api/kraken/use-target":

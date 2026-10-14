@@ -2,6 +2,7 @@ from web_app import WebCommandCenter
 import threading
 import pytest
 from dataclasses import replace
+from time import time_ns
 
 from live.trader import StrategyPerformanceSnapshot, TradeCycleEvent
 
@@ -15,6 +16,42 @@ def test_limited_live_cycle_rechecks_readiness(tmp_path):
     center.trader.set_execution_mode("limited_live")
     with pytest.raises(RuntimeError, match="Live trading is locked"):
         center.run_one_cycle()
+
+
+def test_explicit_kraken_equity_check_records_only_complete_history(tmp_path, monkeypatch):
+    center = WebCommandCenter(
+        tmp_path / "ledger.sqlite3", tmp_path / "vault.json", tmp_path / "vault.key",
+    )
+    observed = time_ns() // 1_000_000
+
+    class Client:
+        def __init__(self):
+            self.fail = True
+
+        def fetch_balance(self):
+            return {"total": {"USD": 100}, "free": {"USD": 100}}
+
+        def fetch_ledger_entries(self, start, end):
+            assert start < end
+            if self.fail:
+                raise RuntimeError("incomplete ledger page")
+            return []
+
+    client = Client()
+    center.client = client
+    monkeypatch.setattr(
+        center.trader.live_risk_engine, "collect",
+        lambda *args: {"observed_at_ms": observed, "equity_usd": 100, "cash_usd": 100},
+    )
+    monkeypatch.setattr(center, "state", lambda: {"live_equity_history": center.ledger.live_equity_history()})
+    with pytest.raises(RuntimeError, match="history check is unavailable"):
+        center.check_live_equity_history()
+    assert center.ledger.live_equity_history()["check_count"] == 0
+
+    client.fail = False
+    result = center.check_live_equity_history()
+    assert result["live_equity_history"]["check_count"] == 1
+    assert result["live_equity_history"]["risk_authoritative"] is False
 
 
 def test_live_readiness_blocks_prior_session_order_intent(tmp_path):

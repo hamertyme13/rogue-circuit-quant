@@ -14,6 +14,7 @@ REQUIRED_LIVE_PERMISSIONS = {
     "query-funds",
     "query-open-trades",
     "query-closed-trades",
+    "query-ledger",
     "modify-trades",
     "close-trades",
 }
