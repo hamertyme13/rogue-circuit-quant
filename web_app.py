@@ -224,6 +224,7 @@ class WebCommandCenter:
                 ],
                 "live_positions": self.ledger.live_positions(),
                 "live_equity_history": self.ledger.live_equity_history(),
+                "live_equity_window": self.ledger.live_equity_window(),
                 "live_execution_telemetry": self.ledger.live_execution_telemetry(),
                 "live_risk_decisions": [
                     {

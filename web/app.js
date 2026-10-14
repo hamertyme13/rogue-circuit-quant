@@ -71,7 +71,7 @@ function render(state) {
   renderMetrics(state.summary);
   renderService(state);
   renderSystem(state);
-  renderExecutionSafety(state.execution_safety, state.live_readiness, state.live_execution_telemetry || [], state.live_risk_decisions || [], state.live_equity_history || {});
+  renderExecutionSafety(state.execution_safety, state.live_readiness, state.live_execution_telemetry || [], state.live_risk_decisions || [], state.live_equity_history || {}, state.live_equity_window || {});
   renderDailySchedule(state.daily_schedule || {});
   renderPaperRuntime(state.paper_runtime || {});
   document.getElementById("bot-symbols").textContent = state.service.symbols.join(", ");
@@ -201,7 +201,7 @@ function renderWorkflow(state) {
     : "No ranking yet";
 }
 
-function renderExecutionSafety(safety, readiness, telemetry, riskDecisions, equityHistory) {
+function renderExecutionSafety(safety, readiness, telemetry, riskDecisions, equityHistory, equityWindow) {
   const permissions = safety.permissions || {};
   const modeSelect = document.getElementById("execution-mode");
   modeSelect.value = safety.mode || "paper";
@@ -240,7 +240,7 @@ function renderExecutionSafety(safety, readiness, telemetry, riskDecisions, equi
     : "No live risk decision recorded.";
   const adjustedChange = equityHistory.cash_flow_adjusted_change_usd;
   document.getElementById("live-equity-history-detail").textContent = equityHistory.check_count
-    ? `${equityHistory.check_count} Kraken equity check(s) | Latest ${money(equityHistory.latest_equity_usd)} | ${adjustedChange == null ? "Change unavailable" : `Observed cash-flow-adjusted change ${money(adjustedChange)}`} | Live risk locked`
+    ? `${equityHistory.check_count} Kraken equity check(s) | Latest ${money(equityHistory.latest_equity_usd)} | ${adjustedChange == null ? "Change unavailable" : `Observed cash-flow-adjusted change ${money(adjustedChange)}`} | ${equityWindow.coverage_complete ? `Sampled 24h loss ${equityWindow.sampled_daily_loss_percent.toFixed(2)}%, drawdown ${equityWindow.sampled_drawdown_percent.toFixed(2)}%` : (equityWindow.reasons || []).join(" ")} | Live risk locked`
     : "No Kraken equity checks recorded.";
   document.getElementById("automation-status").textContent = safety.mode === "shadow"
     ? "Shadow mode"

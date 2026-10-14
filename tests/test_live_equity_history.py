@@ -93,3 +93,38 @@ def test_missing_or_changed_prior_flow_blocks_new_checkpoint(tmp_path):
             entries=[entry("L-deposit", "deposit", "USD", 11, 1500)],
         )
     assert ledger.live_equity_history()["check_count"] == 2
+
+
+def test_sampled_window_adjusts_flows_but_never_authorizes_risk(tmp_path):
+    ledger = InvestmentLedger(tmp_path / "ledger.sqlite3")
+    hour = 3_600_000
+    start = 100 * hour
+    for index in range(25):
+        observed = start + index * hour
+        deposit = [entry("L-deposit", "deposit", "USD", 20, (start + 12 * hour - 1) / 1000)] if index >= 12 else []
+        equity = 100 + (20 if index >= 12 else 0) - (5 if index >= 18 else 0)
+        ledger.record_live_equity_check(
+            observed_at_ms=observed, equity_usd=equity, cash_usd=equity,
+            coverage_start_ms=start - 1000, entries=deposit,
+        )
+    report = ledger.live_equity_window(now_ms=start + 24 * hour)
+    assert report["coverage_complete"] is True
+    assert report["sampled_daily_loss_percent"] == pytest.approx(5)
+    assert report["sampled_drawdown_percent"] == pytest.approx(5)
+    assert report["risk_authoritative"] is False
+
+
+def test_sampled_window_rejects_gaps_and_stale_checks(tmp_path):
+    ledger = InvestmentLedger(tmp_path / "ledger.sqlite3")
+    start = 400_000_000
+    for observed in (start, start + 24 * 3_600_000):
+        ledger.record_live_equity_check(
+            observed_at_ms=observed, equity_usd=100, cash_usd=100,
+            coverage_start_ms=start - 1000, entries=[],
+        )
+    report = ledger.live_equity_window(now_ms=start + 24 * 3_600_000)
+    assert report["coverage_complete"] is False
+    assert "gap" in " ".join(report["reasons"])
+    assert report["sampled_daily_loss_percent"] is None
+    stale = ledger.live_equity_window(now_ms=start + 25 * 3_600_000)
+    assert "stale" in " ".join(stale["reasons"])

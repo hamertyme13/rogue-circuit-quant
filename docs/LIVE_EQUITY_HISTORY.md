@@ -26,5 +26,12 @@ field remains false, and Limited Live remains locked even after successful
 checks. Do not add the ledger permission or enable live orders merely to test
 this feature.
 
+The 24-hour coverage report requires a checkpoint no more than five minutes old,
+a checkpoint within one hour before the 24-hour baseline, no gap over one hour,
+and ledger coverage back to that baseline. Only then does it display sampled
+cash-flow-adjusted daily loss and peak-to-trough drawdown. These observations
+can miss intrahour price moves and are not risk-authoritative; the live order
+gate still receives no daily-loss or drawdown baseline.
+
 Reference: [Kraken Get Ledgers Info](https://docs.kraken.com/api-reference/account-data/get-ledgers-info)
 and [Kraken Get API Key Info permissions](https://docs.kraken.com/api/docs/rest-api/get-api-key-info).

@@ -1309,6 +1309,73 @@ class InvestmentLedger:
             )
         return result
 
+    def live_equity_window(self, now_ms: int | None = None) -> dict:
+        """Report sampled 24-hour risk evidence without authorizing live orders."""
+        from time import time_ns
+
+        now_ms = now_ms if now_ms is not None else time_ns() // 1_000_000
+        with self._connect() as conn:
+            checks = conn.execute(
+                "SELECT * FROM live_equity_checks ORDER BY observed_at_ms"
+            ).fetchall()
+            flows = conn.execute(
+                "SELECT * FROM live_external_flows ORDER BY occurred_at_ms, ledger_id"
+            ).fetchall()
+        report = {
+            "coverage_complete": False,
+            "risk_authoritative": False,
+            "reasons": [],
+            "sampled_daily_loss_percent": None,
+            "sampled_drawdown_percent": None,
+            "window_check_count": 0,
+        }
+        if not checks:
+            report["reasons"].append("No Kraken equity checkpoints recorded.")
+            return report
+        latest = checks[-1]
+        if latest["observed_at_ms"] > now_ms or now_ms - latest["observed_at_ms"] > 300_000:
+            report["reasons"].append("Latest Kraken equity checkpoint is stale.")
+        target = latest["observed_at_ms"] - 86_400_000
+        baseline = next((row for row in reversed(checks) if row["observed_at_ms"] <= target), None)
+        if baseline is None or target - baseline["observed_at_ms"] > 3_600_000:
+            report["reasons"].append("No checkpoint within one hour before the 24-hour baseline.")
+            return report
+        window = [row for row in checks if row["observed_at_ms"] >= baseline["observed_at_ms"]]
+        report["window_check_count"] = len(window)
+        if any(
+            right["observed_at_ms"] - left["observed_at_ms"] > 3_600_000
+            for left, right in zip(window, window[1:])
+        ):
+            report["reasons"].append("Equity checkpoints have a gap longer than one hour.")
+        if any(row["coverage_start_ms"] > baseline["observed_at_ms"] for row in window[1:]):
+            report["reasons"].append("Kraken ledger coverage does not span the baseline.")
+        if report["reasons"]:
+            return report
+        baseline_time = baseline["observed_at_ms"]
+        adjusted = []
+        for check in window:
+            net_flow = sum(
+                flow["amount_usd"] for flow in flows
+                if baseline_time < flow["occurred_at_ms"] <= check["observed_at_ms"]
+            )
+            adjusted.append(check["equity_usd"] - net_flow)
+        baseline_equity = adjusted[0]
+        if baseline_equity <= 0:
+            report["reasons"].append("Baseline equity is not positive.")
+            return report
+        peak = adjusted[0]
+        drawdown = 0.0
+        for value in adjusted[1:]:
+            if peak > 0:
+                drawdown = max(drawdown, (peak - value) / peak * 100)
+            peak = max(peak, value)
+        report["coverage_complete"] = True
+        report["sampled_daily_loss_percent"] = max(
+            0.0, (baseline_equity - adjusted[-1]) / baseline_equity * 100
+        )
+        report["sampled_drawdown_percent"] = drawdown
+        return report
+
     def live_positions(self) -> list[dict]:
         with self._connect() as conn:
             rows = conn.execute(
