@@ -43,6 +43,7 @@ from risk.position_manager import PositionManager
 from risk.position_size import PositionSizer
 from risk.risk_manager import RiskManager
 from risk.allocation import PortfolioAllocator
+from risk.live_portfolio import LivePortfolioRiskEngine, LiveRiskDecision
 from live.execution_safety import (
     EXECUTION_MODES,
     LIMITED_LIVE,
@@ -113,6 +114,7 @@ class AutomatedKrakenTrader:
         self.optimizer = StrategyOptimizer()
         self.portfolio = Portfolio(STARTING_BALANCE)
         self.risk = RiskManager(self.portfolio)
+        self.live_risk_engine = LivePortfolioRiskEngine()
         self.allocator = PortfolioAllocator(
             max_open_positions=MAX_OPEN_POSITIONS,
             max_portfolio_exposure=MAX_PORTFOLIO_EXPOSURE,
@@ -145,7 +147,6 @@ class AutomatedKrakenTrader:
         self.live_symbol_allowlist = set()
         self.live_order_attempts = 0
         self.live_submission_uncertain = False
-        self.live_owned_symbols = set()
         self.live_session_id = ""
         self.live_order_journal = None
         self.stop_requested = lambda: False
@@ -307,7 +308,6 @@ class AutomatedKrakenTrader:
         if normalized == LIMITED_LIVE and self.execution_mode != LIMITED_LIVE:
             self.live_order_attempts = 0
             self.live_submission_uncertain = False
-            self.live_owned_symbols = set()
             self.live_session_id = uuid4().hex
         self.execution_mode = normalized
 
@@ -414,7 +414,7 @@ class AutomatedKrakenTrader:
         if self.mode == SHADOW:
             return self._shadow_buy(symbol, signal)
 
-        if not self.risk.can_open_trade(
+        if self.mode != LIMITED_LIVE and not self.risk.can_open_trade(
             symbol,
             enforce_position_limit=False,
         ):
@@ -435,35 +435,30 @@ class AutomatedKrakenTrader:
                 opportunity_reason=self._opportunity_reason(symbol),
             )
 
-        quantity = self.sizer.calculate_quantity(
-            self.portfolio.cash,
-            signal.price,
-        )
         order_cap = self.max_order_notional
         if self.mode == LIMITED_LIVE:
             order_cap = min(order_cap, LIMITED_LIVE_MAX_ORDER_NOTIONAL)
-        quantity = min(quantity, order_cap / signal.price)
-        allocation = self.allocator.allocate(
-            self.portfolio,
-            symbol,
-            quantity * signal.price,
-            order_cap,
-        )
-        self.last_allocation_decisions[symbol] = allocation.as_dict()
-        if not allocation.allowed:
-            return TradeCycleEvent(
-                symbol=symbol,
-                action=signal.action,
-                confidence=signal.confidence,
-                price=signal.price,
-                strategy=signal.strategy,
-                executed=False,
-                reason=f"Allocation blocked: {allocation.reason}",
-                mode=self.mode,
-                opportunity=self._is_opportunity(symbol, signal),
-                opportunity_reason=self._opportunity_reason(symbol),
+            if not isfinite(signal.price) or signal.price <= 0:
+                raise RuntimeError("Live buy blocked: signal price is invalid.")
+            quantity = order_cap / signal.price
+        else:
+            quantity = min(
+                self.sizer.calculate_quantity(self.portfolio.cash, signal.price),
+                order_cap / signal.price,
             )
-        quantity = allocation.approved_notional / signal.price
+            allocation = self.allocator.allocate(
+                self.portfolio, symbol, quantity * signal.price, order_cap,
+            )
+            self.last_allocation_decisions[symbol] = allocation.as_dict()
+            if not allocation.allowed:
+                return TradeCycleEvent(
+                    symbol=symbol, action=signal.action, confidence=signal.confidence,
+                    price=signal.price, strategy=signal.strategy, executed=False,
+                    reason=f"Allocation blocked: {allocation.reason}", mode=self.mode,
+                    opportunity=self._is_opportunity(symbol, signal),
+                    opportunity_reason=self._opportunity_reason(symbol),
+                )
+            quantity = allocation.approved_notional / signal.price
 
         if self.mode == PAPER:
             self.positions.open_position(
@@ -494,6 +489,7 @@ class AutomatedKrakenTrader:
             "buy",
             quantity,
             signal.price,
+            fit_to_available=self.mode == LIMITED_LIVE,
         )
         self.last_order_previews[symbol] = preview.as_dict()
 
@@ -522,7 +518,6 @@ class AutomatedKrakenTrader:
         order_id = self._order_id(order)
         order_status = self._order_status(order)
         filled_quantity = self._filled_quantity(order)
-        fill_price = self._fill_price(order, signal.price)
 
         if filled_quantity <= 0:
             return TradeCycleEvent(
@@ -541,27 +536,17 @@ class AutomatedKrakenTrader:
                 opportunity_reason=self._opportunity_reason(symbol),
             )
 
-        self.positions.open_position(
-            symbol,
-            signal,
-            filled_quantity,
-            order_id=order_id,
-            order_status=order_status,
-            fill_price=fill_price,
-        )
-        self.live_owned_symbols.add(symbol)
-
         return TradeCycleEvent(
             symbol=symbol,
             action=signal.action,
             confidence=signal.confidence,
             price=signal.price,
             strategy=signal.strategy,
-            executed=True,
+            executed=False,
             quantity=filled_quantity,
             order_id=order_id,
             order_status=order_status,
-            reason="Live buy filled and tracked.",
+            reason="Kraken order observed; live fill accounting awaits reconciliation.",
             mode=self.mode,
             opportunity=self._is_opportunity(symbol, signal),
             opportunity_reason=self._opportunity_reason(symbol),
@@ -642,7 +627,15 @@ class AutomatedKrakenTrader:
 
     def _sell(self, symbol: str, signal) -> TradeCycleEvent:
 
-        if self.mode == LIMITED_LIVE and symbol not in self.live_owned_symbols:
+        live_position = None
+        if self.mode == LIMITED_LIVE:
+            if self.live_order_journal is not None:
+                live_position = next(
+                    (row for row in self.live_order_journal.live_positions()
+                     if row["symbol"] == symbol and row["quantity"] > 0),
+                    None,
+                )
+        if self.mode == LIMITED_LIVE and live_position is None:
             return TradeCycleEvent(
                 symbol=symbol,
                 action=signal.action,
@@ -650,11 +643,11 @@ class AutomatedKrakenTrader:
                 price=signal.price,
                 strategy=signal.strategy,
                 executed=False,
-                reason="Live sell blocked: position was not opened in this live session.",
+                reason="Live sell blocked: no verified bot-owned position.",
                 mode=self.mode,
             )
 
-        if not self.portfolio.has_open_position_for(symbol):
+        if self.mode != LIMITED_LIVE and not self.portfolio.has_open_position_for(symbol):
             return TradeCycleEvent(
                 symbol=symbol,
                 action=signal.action,
@@ -666,8 +659,10 @@ class AutomatedKrakenTrader:
                 mode=self.mode,
             )
 
-        open_trade = self.portfolio.open_position_for(symbol)
-        quantity = open_trade.quantity
+        quantity = (
+            live_position["quantity"] if live_position is not None
+            else self.portfolio.open_position_for(symbol).quantity
+        )
 
         if self.mode == PAPER:
             self.positions.close_position(
@@ -752,23 +747,17 @@ class AutomatedKrakenTrader:
                 mode=self.mode,
             )
 
-        self.positions.close_position(
-            symbol,
-            signal,
-        )
-        self.live_owned_symbols.discard(symbol)
-
         return TradeCycleEvent(
             symbol=symbol,
             action=signal.action,
             confidence=signal.confidence,
             price=signal.price,
             strategy=signal.strategy,
-            executed=True,
+            executed=False,
             quantity=min(filled_quantity, quantity),
             order_id=order_id,
             order_status=order_status,
-            reason="Live sell filled and tracked.",
+            reason="Kraken order observed; live fill accounting awaits reconciliation.",
             mode=self.mode,
         )
 
@@ -796,15 +785,22 @@ class AutomatedKrakenTrader:
             raise RuntimeError(
                 "Live order blocked: reconcile the previous submission on Kraken."
             )
-        if side == "buy" and self.portfolio.has_open_position_for(symbol):
-            raise RuntimeError("Live buy blocked: position already tracked.")
-        if side == "sell" and symbol not in self.live_owned_symbols:
-            raise RuntimeError("Live sell blocked: no session-owned position.")
-        if quantity <= 0:
+        if self.live_order_journal is None:
+            raise RuntimeError("Live order blocked: persistent journal is unavailable.")
+        owned = {
+            row["symbol"]: row["quantity"]
+            for row in self.live_order_journal.live_positions() if row["quantity"] > 0
+        }
+        if side == "buy" and owned.get(symbol, 0) > 0:
+            raise RuntimeError("Live buy blocked: bot-owned position already exists.")
+        if side == "sell" and quantity > owned.get(symbol, 0) + 1e-8:
+            raise RuntimeError("Live sell blocked: no verified bot-owned quantity.")
+        if not isfinite(quantity) or quantity <= 0:
             raise RuntimeError("Live order blocked: quantity must be positive.")
         ticker = self.client.fetch_ticker(symbol)
         reference_price = float(ticker.get("ask" if side == "buy" else "bid") or 0)
-        if reference_price <= 0 or quantity * reference_price > LIMITED_LIVE_MAX_ORDER_NOTIONAL:
+        if (not isfinite(reference_price) or reference_price <= 0
+                or quantity * reference_price > LIMITED_LIVE_MAX_ORDER_NOTIONAL):
             raise RuntimeError("Live order blocked: current price exceeds the $10 order cap.")
         if self.client.fetch_open_orders(symbol):
             raise RuntimeError("Live order blocked: an exchange order is already open.")
@@ -813,13 +809,31 @@ class AutomatedKrakenTrader:
         validated_at_ms = time.time_ns() // 1_000_000
         if self.kill_switch.active():
             raise RuntimeError("Live order blocked: emergency stop is active.")
-        base_balance_before = KrakenBalanceValuator.asset_total(
-            self.client.fetch_balance(), symbol.split("/")[0]
+        try:
+            balance = self.client.fetch_balance()
+            base_balance_before = KrakenBalanceValuator.asset_total(
+                balance, symbol.split("/")[0]
+            )
+            risk_decision = self.live_risk_engine.evaluate(
+                self.client, self.live_order_journal, balance,
+                symbol, side, quantity, reference_price,
+            )
+        except Exception:
+            risk_decision = LiveRiskDecision(
+                allowed=False,
+                requested_notional=quantity * reference_price,
+                approved_notional=0.0,
+                reasons=("Kraken live risk snapshot is unavailable.",),
+                snapshot={},
+                thresholds=dict(self.live_risk_engine.thresholds),
+            )
+        self.live_order_journal.record_live_risk_decision(
+            client_order_id, symbol, side, risk_decision.as_dict(),
         )
+        if not risk_decision.allowed:
+            raise RuntimeError("Live order blocked: " + " ".join(risk_decision.reasons))
         if self.kill_switch.active():
             raise RuntimeError("Live order blocked: emergency stop is active.")
-        if self.live_order_journal is None:
-            raise RuntimeError("Live order blocked: persistent journal is unavailable.")
         self.live_order_journal.begin_live_order(
             self.live_session_id, client_order_id, symbol, side, quantity,
             LIMITED_LIVE_MAX_SESSION_ORDERS, base_balance_before,

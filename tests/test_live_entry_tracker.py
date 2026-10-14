@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from types import SimpleNamespace
 import pytest
 
 import live.trader as trader_module
@@ -11,6 +12,20 @@ from live.trader import (
 from models.signal import Signal
 from risk.portfolio import Portfolio
 from risk.position_manager import PositionManager
+from risk.live_portfolio import LivePortfolioRiskEngine, LiveRiskDecision
+
+
+@pytest.fixture
+def approved_live_risk(monkeypatch):
+    """Keep exchange-response tests focused on submission and journal behavior."""
+    def approve(self, client, ledger, balance, symbol, side, quantity, price):
+        return LiveRiskDecision(
+            allowed=True, requested_notional=quantity * price,
+            approved_notional=quantity * price, reasons=(),
+            snapshot={"test_only": True}, thresholds=dict(self.thresholds),
+        )
+
+    monkeypatch.setattr(LivePortfolioRiskEngine, "evaluate", approve)
 
 
 def signal(
@@ -288,11 +303,69 @@ def test_limited_live_never_sells_a_paper_position():
     trader.set_execution_mode("limited_live")
     event = trader._sell("BTC/USD", signal(action="SELL", price=100))
     assert event.executed is False
-    assert "not opened in this live session" in event.reason
+    assert "no verified bot-owned position" in event.reason
     assert trader.portfolio.has_open_position_for("BTC/USD")
 
 
-def test_live_order_boundary_caps_and_counts_attempts(monkeypatch, tmp_path):
+def test_limited_live_buy_does_not_size_or_book_from_paper_portfolio(monkeypatch):
+    trader = AutomatedKrakenTrader()
+    trader.positions.open_position("BTC/USD", signal(price=100), 0.05)
+    paper_quantity = trader.portfolio.open_position_for("BTC/USD").quantity
+    trader.set_execution_mode("limited_live")
+    trader.live_symbol_allowlist = {"BTC/USD"}
+    preview_calls = []
+
+    def preview(client, symbol, side, quantity, price, **options):
+        preview_calls.append((quantity, options))
+        return SimpleNamespace(
+            valid=True, quantity=quantity, client_order_id="ca-buy",
+            as_dict=lambda: {"valid": True},
+        )
+
+    monkeypatch.setattr(trader.execution_safety, "preview", preview)
+    monkeypatch.setattr(trader, "_place_live_order", lambda *args: {
+        "id": "kraken-buy", "status": "closed", "filled": 0.1,
+    })
+    event = trader._buy("BTC/USD", signal(price=100))
+    assert preview_calls == [(0.1, {"fit_to_available": True})]
+    assert event.executed is False
+    assert "awaits reconciliation" in event.reason
+    assert trader.portfolio.open_position_for("BTC/USD").quantity == paper_quantity
+
+
+def test_limited_live_sell_uses_verified_fill_not_paper_position(monkeypatch, tmp_path):
+    trader = AutomatedKrakenTrader()
+    ledger = InvestmentLedger(tmp_path / "ledger.sqlite3")
+    ledger.begin_live_order("session", "ca-buy", "BTC/USD", "buy", 0.02, 2)
+    ledger.update_live_order("ca-buy", "observed", "kraken-buy")
+    ledger.record_live_fills("ca-buy", [{
+        "trade_id": "trade-1", "exchange_order_id": "kraken-buy",
+        "symbol": "BTC/USD", "side": "buy", "quantity": 0.02,
+        "price": 100, "fee": 0, "fee_currency": "USD", "timestamp_ms": 1000,
+    }])
+    trader.live_order_journal = ledger
+    trader.set_execution_mode("limited_live")
+    seen = []
+
+    def preview(client, symbol, side, quantity, price):
+        seen.append(quantity)
+        return SimpleNamespace(
+            valid=True, quantity=quantity, client_order_id="ca-sell",
+            as_dict=lambda: {"valid": True},
+        )
+
+    monkeypatch.setattr(trader.execution_safety, "preview", preview)
+    monkeypatch.setattr(trader, "_place_live_order", lambda *args: {
+        "id": "kraken-sell", "status": "closed", "filled": 0.02,
+    })
+    event = trader._sell("BTC/USD", signal(action="SELL", price=100))
+    assert seen == [0.02]
+    assert event.executed is False
+    assert ledger.live_positions()[0]["quantity"] == pytest.approx(0.02)
+    assert not trader.portfolio.has_open_position_for("BTC/USD")
+
+
+def test_live_order_boundary_caps_and_counts_attempts(monkeypatch, tmp_path, approved_live_risk):
     class Client:
         def __init__(self):
             self.sent = []
@@ -388,10 +461,11 @@ def test_missing_balance_blocks_live_submission_before_intent(monkeypatch, tmp_p
     trader.set_execution_mode("limited_live")
     trader.live_symbol_allowlist = {"BTC/USD"}
 
-    with pytest.raises(TimeoutError, match="balance unavailable"):
+    with pytest.raises(RuntimeError, match="risk snapshot is unavailable"):
         trader._place_live_order("BTC/USD", "buy", 0.05, "ca-no-balance")
     assert trader.live_order_journal.live_order_intents() == []
     assert trader.live_order_attempts == 0
+    assert trader.live_order_journal.live_risk_decisions()[0]["allowed"] == 0
 
 
 @pytest.mark.parametrize(
@@ -405,6 +479,7 @@ def test_missing_balance_blocks_live_submission_before_intent(monkeypatch, tmp_p
 )
 def test_live_submission_requires_fresh_matching_full_fill(
     monkeypatch, tmp_path, status, filled, client_id, expected_observed,
+    approved_live_risk,
 ):
     class Client:
         lookups = 0
@@ -468,7 +543,9 @@ def test_live_submission_requires_fresh_matching_full_fill(
         assert client.submissions == 1
 
 
-def test_live_submission_rejects_client_id_without_exchange_id(monkeypatch, tmp_path):
+def test_live_submission_rejects_client_id_without_exchange_id(
+    monkeypatch, tmp_path, approved_live_risk,
+):
     class Client:
         def fetch_ticker(self, symbol):
             return {"ask": 100}
@@ -499,7 +576,7 @@ def test_live_submission_rejects_client_id_without_exchange_id(monkeypatch, tmp_
     assert row["status"] == "uncertain"
     assert row["order_id"] == ""
 
-def test_emergency_stop_after_live_dry_run_prevents_submission(monkeypatch):
+def test_emergency_stop_after_live_dry_run_prevents_submission(monkeypatch, tmp_path):
     class Client:
         def fetch_ticker(self, symbol):
             return {"ask": 100}
@@ -515,6 +592,7 @@ def test_emergency_stop_after_live_dry_run_prevents_submission(monkeypatch):
 
     monkeypatch.setattr(trader_module, "ALLOW_LIVE_TRADING", True)
     trader = AutomatedKrakenTrader(client=Client())
+    trader.live_order_journal = InvestmentLedger(tmp_path / "ledger.sqlite3")
     trader.set_execution_mode("limited_live")
     trader.live_symbol_allowlist = {"BTC/USD"}
     with pytest.raises(RuntimeError, match="emergency stop"):
@@ -522,7 +600,9 @@ def test_emergency_stop_after_live_dry_run_prevents_submission(monkeypatch):
     assert trader.live_order_attempts == 0
 
 
-def test_incomplete_live_order_response_stays_uncertain(monkeypatch, tmp_path):
+def test_incomplete_live_order_response_stays_uncertain(
+    monkeypatch, tmp_path, approved_live_risk,
+):
     class Client:
         def fetch_ticker(self, symbol):
             return {"ask": 100}
@@ -549,7 +629,9 @@ def test_incomplete_live_order_response_stays_uncertain(monkeypatch, tmp_path):
     assert trader.live_order_journal.live_order_intents()[0]["status"] == "uncertain"
 
 
-def test_telemetry_write_failure_before_submission_keeps_live_locked(monkeypatch, tmp_path):
+def test_telemetry_write_failure_before_submission_keeps_live_locked(
+    monkeypatch, tmp_path, approved_live_risk,
+):
     class Client:
         def fetch_ticker(self, symbol):
             return {"ask": 100}
@@ -582,3 +664,70 @@ def test_telemetry_write_failure_before_submission_keeps_live_locked(monkeypatch
     assert trader.live_order_attempts == 0
     assert ledger.live_order_intents()[0]["status"] == "pending"
     assert ledger.live_order_block_reason("new-session", 2)
+
+
+def test_risk_audit_failure_prevents_live_submission(
+    monkeypatch, tmp_path, approved_live_risk,
+):
+    class Client:
+        def fetch_ticker(self, symbol):
+            return {"ask": 100}
+
+        def fetch_open_orders(self, symbol):
+            return []
+
+        def validate_market_order(self, symbol, side, amount):
+            return {"result": {"descr": {"order": "validated"}}}
+
+        def fetch_balance(self):
+            return {"total": {"BTC": 0}}
+
+        def create_market_order(self, *args, **kwargs):
+            raise AssertionError("Risk audit failure must prevent submission.")
+
+    monkeypatch.setattr(trader_module, "ALLOW_LIVE_TRADING", True)
+    trader = AutomatedKrakenTrader(client=Client())
+    ledger = InvestmentLedger(tmp_path / "ledger.sqlite3")
+    trader.live_order_journal = ledger
+    trader.set_execution_mode("limited_live")
+    trader.live_symbol_allowlist = {"BTC/USD"}
+    def fail_audit(*args):
+        raise RuntimeError("risk audit unavailable")
+
+    monkeypatch.setattr(ledger, "record_live_risk_decision", fail_audit)
+    with pytest.raises(RuntimeError, match="risk audit unavailable"):
+        trader._place_live_order("BTC/USD", "buy", 0.05, "ca-audit-fail")
+    assert ledger.live_order_intents() == []
+    assert trader.live_order_attempts == 0
+
+
+def test_real_live_risk_gate_blocks_without_verified_history(monkeypatch, tmp_path):
+    class Client:
+        def fetch_ticker(self, symbol):
+            return {"ask": 100, "bid": 99}
+
+        def fetch_open_orders(self, symbol=None):
+            return []
+
+        def validate_market_order(self, symbol, side, amount):
+            return {"result": {"descr": {"order": "validated"}}}
+
+        def fetch_balance(self):
+            return {"total": {"USD": 100, "BTC": 0},
+                    "free": {"USD": 100, "BTC": 0}}
+
+        def create_market_order(self, *args, **kwargs):
+            raise AssertionError("Unavailable loss history must prevent submission.")
+
+    monkeypatch.setattr(trader_module, "ALLOW_LIVE_TRADING", True)
+    trader = AutomatedKrakenTrader(client=Client())
+    ledger = InvestmentLedger(tmp_path / "ledger.sqlite3")
+    trader.live_order_journal = ledger
+    trader.set_execution_mode("limited_live")
+    trader.live_symbol_allowlist = {"BTC/USD"}
+
+    with pytest.raises(RuntimeError, match="baselines are unavailable"):
+        trader._place_live_order("BTC/USD", "buy", 0.005, "ca-no-history")
+    assert ledger.live_order_intents() == []
+    assert ledger.live_risk_decisions()[0]["allowed"] == 0
+    assert trader.live_order_attempts == 0

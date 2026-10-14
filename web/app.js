@@ -71,7 +71,7 @@ function render(state) {
   renderMetrics(state.summary);
   renderService(state);
   renderSystem(state);
-  renderExecutionSafety(state.execution_safety, state.live_readiness, state.live_execution_telemetry || []);
+  renderExecutionSafety(state.execution_safety, state.live_readiness, state.live_execution_telemetry || [], state.live_risk_decisions || []);
   renderDailySchedule(state.daily_schedule || {});
   renderPaperRuntime(state.paper_runtime || {});
   document.getElementById("bot-symbols").textContent = state.service.symbols.join(", ");
@@ -201,7 +201,7 @@ function renderWorkflow(state) {
     : "No ranking yet";
 }
 
-function renderExecutionSafety(safety, readiness, telemetry) {
+function renderExecutionSafety(safety, readiness, telemetry, riskDecisions) {
   const permissions = safety.permissions || {};
   const modeSelect = document.getElementById("execution-mode");
   modeSelect.value = safety.mode || "paper";
@@ -234,6 +234,10 @@ function renderExecutionSafety(safety, readiness, telemetry) {
   document.getElementById("live-execution-telemetry-detail").textContent = latestExecution
     ? `${latestExecution.symbol} ${latestExecution.side.toUpperCase()} | Validation to submit: ${duration(latestExecution.validation_to_submit_ms)} | Submit to acknowledgment: ${duration(latestExecution.submit_to_ack_ms)} | Recorded fills: ${latestExecution.filled_quantity} | Status: ${latestExecution.journal_status}`
     : "No live execution telemetry recorded.";
+  const latestRisk = riskDecisions[0];
+  document.getElementById("live-risk-decision-detail").textContent = latestRisk
+    ? `${latestRisk.symbol} ${latestRisk.side.toUpperCase()} | ${latestRisk.allowed ? "Allowed" : "Blocked"} | Requested ${money(latestRisk.requested_notional)} | ${latestRisk.reasons.length ? latestRisk.reasons.join(" ") : "All recorded risk limits passed."}`
+    : "No live risk decision recorded.";
   document.getElementById("automation-status").textContent = safety.mode === "shadow"
     ? "Shadow mode"
     : safety.mode === "limited_live"

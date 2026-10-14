@@ -224,6 +224,16 @@ class WebCommandCenter:
                 ],
                 "live_positions": self.ledger.live_positions(),
                 "live_execution_telemetry": self.ledger.live_execution_telemetry(),
+                "live_risk_decisions": [
+                    {
+                        "client_order_id": row["client_order_id"],
+                        "symbol": row["symbol"],
+                        "side": row["side"],
+                        "created_at": row["created_at"],
+                        **json.loads(row["decision_json"]),
+                    }
+                    for row in self.ledger.live_risk_decisions()[:10]
+                ],
                 "execution_safety": {
                     "mode": self.trader.mode,
                     "available_modes": sorted(EXECUTION_MODES),
@@ -1287,6 +1297,10 @@ class WebCommandCenter:
 
         if not ALLOW_LIVE_TRADING:
             reasons.append("Live order submission is disabled by configuration.")
+
+        reasons.append(
+            "Verified Kraken daily-loss and drawdown baselines are unavailable."
+        )
 
         journal_reason = self.ledger.live_order_block_reason(
             self.trader.live_session_id if self.trader.mode == LIMITED_LIVE else None,

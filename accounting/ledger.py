@@ -1158,6 +1158,33 @@ class InvestmentLedger:
             })
         return reports
 
+    def record_live_risk_decision(
+        self, client_order_id: str, symbol: str, side: str, decision: dict,
+    ):
+        if not client_order_id or not symbol or side not in {"buy", "sell"}:
+            raise ValueError("Invalid live risk decision identity.")
+        payload = json.dumps(decision, sort_keys=True, allow_nan=False)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO live_risk_decisions (
+                    client_order_id, symbol, side, allowed,
+                    requested_notional, approved_notional, decision_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    client_order_id, symbol, side, int(decision["allowed"]),
+                    decision["requested_notional"], decision["approved_notional"],
+                    payload, self._now(),
+                ),
+            )
+
+    def live_risk_decisions(self):
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT * FROM live_risk_decisions ORDER BY id DESC"
+            ).fetchall()
+
     def live_positions(self) -> list[dict]:
         with self._connect() as conn:
             rows = conn.execute(
@@ -1528,6 +1555,21 @@ class InvestmentLedger:
                     ask REAL,
                     exchange_order_id TEXT NOT NULL DEFAULT '',
                     UNIQUE (client_order_id, event_type)
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS live_risk_decisions (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    client_order_id TEXT NOT NULL UNIQUE,
+                    symbol TEXT NOT NULL,
+                    side TEXT NOT NULL,
+                    allowed INTEGER NOT NULL,
+                    requested_notional REAL NOT NULL,
+                    approved_notional REAL NOT NULL,
+                    decision_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
                 )
                 """
             )

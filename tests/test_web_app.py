@@ -29,6 +29,7 @@ def test_live_readiness_blocks_prior_session_order_intent(tmp_path):
     center.ledger.update_live_order("ca-existing", "observed", "kraken-1")
     state = center.state()
     reasons = state["live_readiness"]["reasons"]
+    assert any("daily-loss and drawdown baselines" in reason for reason in reasons)
     assert state["live_execution_telemetry"][0]["submit_to_ack_ms"] is None
     assert any("prior-session orders" in reason for reason in reasons)
     assert state["execution_safety"]["live_order_journal"] == {

@@ -144,6 +144,14 @@ Useful environment variables:
 - `ROGUE_QUANT_LIVE_SLIPPAGE_RATE`: slippage reserve used by order previews
 - `ROGUE_QUANT_LIVE_CASH_RESERVE_RATE`: cash buffer retained around live buys
 
+Limited Live remains locked. Its final order boundary now audits a
+Kraken-derived risk decision and rejects unpriced holdings, open Kraken orders,
+insufficient balances, and exposure breaches. Verified daily-loss and drawdown
+baselines are not yet available, so the live risk gate blocks every order even
+if the configuration flag is enabled. Do not treat this as authorization to
+enable or test real orders. See `docs/LIVE_PORTFOLIO_RISK.md` for the remaining
+prerequisite and accounting rules.
+
 Opportunity alerts mean a symbol passed the configured signal and backtest
 filters. They are not profit guarantees.
 

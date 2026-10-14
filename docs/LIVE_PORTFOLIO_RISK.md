@@ -1,0 +1,27 @@
+# Limited Live Portfolio Risk
+
+The final Limited Live submission boundary now evaluates an exchange-derived
+snapshot and records the exact decision before creating an order intent. The
+decision contains the observed balances, USD bid valuations, bot-owned fill
+quantities, thresholds, approved notional, and blocking reasons. It is stored
+in `live_risk_decisions`; the latest decisions appear in the Trading Stage.
+An unavailable snapshot, failed audit write, stale quote, unpriced asset, or
+invalid balance blocks submission. This does not change the $10 order cap or
+the two-attempt session cap.
+Any account-wide open Kraken order also blocks, including orders on another
+market, because its eventual fill could change exposure after the snapshot.
+
+Buys check free USD, fee/slippage-adjusted spending, cash reserve, aggregate
+and per-asset exposure, and open position count. Sells require both a verified
+Circuit Alpha-owned live fill and sufficient free Kraken asset balance. Paper
+positions do not establish live ownership, size a live buy, or get updated by
+an order response; confirmed fills enter the live ledger only through explicit
+reconciliation.
+
+Daily-loss and drawdown limits are intentionally **not** inferred from the
+current balance. Deposits, withdrawals, transfers, and non-bot trades can
+change account equity. A verified, cash-flow-adjusted historical baseline is
+not yet available, so these metrics remain unavailable and every Limited Live
+risk decision is blocked. This is an explicit remaining prerequisite to any
+controlled live experiment, not a setting to bypass. Kraken can still be
+managed directly outside Circuit Alpha.
