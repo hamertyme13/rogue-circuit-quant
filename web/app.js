@@ -71,7 +71,7 @@ function render(state) {
   renderMetrics(state.summary);
   renderService(state);
   renderSystem(state);
-  renderExecutionSafety(state.execution_safety, state.live_readiness);
+  renderExecutionSafety(state.execution_safety, state.live_readiness, state.live_execution_telemetry || []);
   renderDailySchedule(state.daily_schedule || {});
   renderPaperRuntime(state.paper_runtime || {});
   document.getElementById("bot-symbols").textContent = state.service.symbols.join(", ");
@@ -201,7 +201,7 @@ function renderWorkflow(state) {
     : "No ranking yet";
 }
 
-function renderExecutionSafety(safety, readiness) {
+function renderExecutionSafety(safety, readiness, telemetry) {
   const permissions = safety.permissions || {};
   const modeSelect = document.getElementById("execution-mode");
   modeSelect.value = safety.mode || "paper";
@@ -229,6 +229,11 @@ function renderExecutionSafety(safety, readiness) {
   document.getElementById("live-order-check-detail").textContent = checks.length
     ? checks.map((check) => `${check.client_order_id}: ${check.exchange_status || "unknown"}, filled ${check.filled ?? "unknown"}, fills ${check.fills_verified ? "matched" : "unverified"}, balance ${check.base_balance ?? "unavailable"}, movement ${check.balance_delta ?? "no baseline"} (${check.movement_consistent ? "consistent" : "unconfirmed"}); ${check.reason} (checked ${shortDate(check.checked_at)})`).join(" | ")
     : "No order check run yet.";
+  const latestExecution = telemetry[0];
+  const duration = (value) => value == null ? "unavailable" : `${value} ms`;
+  document.getElementById("live-execution-telemetry-detail").textContent = latestExecution
+    ? `${latestExecution.symbol} ${latestExecution.side.toUpperCase()} | Validation to submit: ${duration(latestExecution.validation_to_submit_ms)} | Submit to acknowledgment: ${duration(latestExecution.submit_to_ack_ms)} | Recorded fills: ${latestExecution.filled_quantity} | Status: ${latestExecution.journal_status}`
+    : "No live execution telemetry recorded.";
   document.getElementById("automation-status").textContent = safety.mode === "shadow"
     ? "Shadow mode"
     : safety.mode === "limited_live"

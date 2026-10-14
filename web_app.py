@@ -223,6 +223,7 @@ class WebCommandCenter:
                     report.as_dict() for report in live_candidates
                 ],
                 "live_positions": self.ledger.live_positions(),
+                "live_execution_telemetry": self.ledger.live_execution_telemetry(),
                 "execution_safety": {
                     "mode": self.trader.mode,
                     "available_modes": sorted(EXECUTION_MODES),

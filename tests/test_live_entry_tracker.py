@@ -348,6 +348,9 @@ def test_live_order_boundary_caps_and_counts_attempts(monkeypatch, tmp_path):
     assert len(client.validated) == 2
     assert trader.live_order_journal.live_order_intents()[0]["status"] == "uncertain"
     assert trader.live_order_journal.live_order_intents()[0]["base_balance_before"] == 0.25
+    assert [event["event_type"] for event in trader.live_order_journal.live_execution_events()] == [
+        "validated", "intent_recorded", "submission_started", "submission_uncertain",
+    ]
 
     with pytest.raises(RuntimeError, match="reconcile"):
         trader._place_live_order("BTC/USD", "buy", 0.05, "id-3")
@@ -449,6 +452,15 @@ def test_live_submission_requires_fresh_matching_full_fill(
     assert trader.live_order_journal.live_order_intents()[0]["status"] == (
         "observed" if expected_observed else "uncertain"
     )
+    event_types = [
+        event["event_type"] for event in trader.live_order_journal.live_execution_events()
+    ]
+    assert event_types[:4] == [
+        "validated", "intent_recorded", "submission_started", "acknowledged",
+    ]
+    assert event_types[-1] == (
+        "order_observed" if expected_observed else "submission_uncertain"
+    )
     if not expected_observed:
         assert trader.live_submission_uncertain is True
         with pytest.raises(RuntimeError, match="reconcile"):
@@ -535,3 +547,38 @@ def test_incomplete_live_order_response_stays_uncertain(monkeypatch, tmp_path):
     with pytest.raises(RuntimeError, match="reconcile before retrying"):
         trader._place_live_order("BTC/USD", "buy", 0.05, "ca-incomplete")
     assert trader.live_order_journal.live_order_intents()[0]["status"] == "uncertain"
+
+
+def test_telemetry_write_failure_before_submission_keeps_live_locked(monkeypatch, tmp_path):
+    class Client:
+        def fetch_ticker(self, symbol):
+            return {"ask": 100}
+
+        def fetch_open_orders(self, symbol):
+            return []
+
+        def validate_market_order(self, symbol, side, amount):
+            return {"result": {"descr": {"order": "validated"}}}
+
+        def fetch_balance(self):
+            return {"total": {"BTC": 0}}
+
+        def create_market_order(self, *args, **kwargs):
+            raise AssertionError("Telemetry failure must prevent submission.")
+
+    monkeypatch.setattr(trader_module, "ALLOW_LIVE_TRADING", True)
+    trader = AutomatedKrakenTrader(client=Client())
+    ledger = InvestmentLedger(tmp_path / "ledger.sqlite3")
+    trader.live_order_journal = ledger
+    trader.set_execution_mode("limited_live")
+    trader.live_symbol_allowlist = {"BTC/USD"}
+
+    def fail_write(*args, **kwargs):
+        raise RuntimeError("telemetry unavailable")
+
+    monkeypatch.setattr(ledger, "record_live_execution_event", fail_write)
+    with pytest.raises(RuntimeError, match="telemetry unavailable"):
+        trader._place_live_order("BTC/USD", "buy", 0.05, "ca-telemetry-fail")
+    assert trader.live_order_attempts == 0
+    assert ledger.live_order_intents()[0]["status"] == "pending"
+    assert ledger.live_order_block_reason("new-session", 2)

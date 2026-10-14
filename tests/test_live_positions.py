@@ -91,3 +91,40 @@ def test_unrelated_kraken_holding_cannot_be_sold_as_bot_owned(tmp_path):
             fill("trade-1", "kraken-sell", "sell", 0.01, 100, 0, "USD", 1000)
         ])
     assert ledger.live_positions() == []
+
+
+def test_execution_telemetry_is_durable_and_does_not_infer_missing_stages(tmp_path):
+    path = tmp_path / "ledger.sqlite3"
+    ledger = InvestmentLedger(path)
+    make_intent(ledger, "ca-buy", "kraken-buy", "buy", 0.1)
+    ledger.record_live_execution_event("ca-buy", "validated", 1000, bid=99, ask=100)
+    ledger.record_live_execution_event("ca-buy", "intent_recorded", 1010)
+    ledger.record_live_execution_event("ca-buy", "submission_started", 1020)
+    ledger.record_live_execution_event(
+        "ca-buy", "acknowledged", 1050, exchange_order_id="kraken-buy",
+    )
+    ledger.record_live_fills("ca-buy", [
+        fill("trade-1", "kraken-buy", "buy", 0.1, 101, 0.02, "USD", 1100)
+    ])
+    with pytest.raises(ValueError, match="does not match"):
+        ledger.record_live_execution_event(
+            "ca-buy", "order_observed", 1060, exchange_order_id="wrong-order",
+        )
+    with pytest.raises(Exception):
+        ledger.record_live_execution_event("ca-buy", "validated", 1000)
+
+    report = InvestmentLedger(path).live_execution_telemetry()[0]
+    assert report["validation_to_submit_ms"] == 20
+    assert report["submit_to_ack_ms"] == 30
+    assert report["submit_to_first_fill_ms"] == 80
+    assert report["actual_notional"] == pytest.approx(10.1)
+    assert report["fees_by_asset"] == {"USD": 0.02}
+    assert report["average_fill_price"] == pytest.approx(101)
+    assert "order_observed" not in report["event_times_ms"]
+
+    make_intent(ledger, "ca-empty", "kraken-empty", "buy", 0.1)
+    empty = InvestmentLedger(path).live_execution_telemetry()[0]
+    assert empty["validation_to_submit_ms"] is None
+    assert empty["submit_to_ack_ms"] is None
+    assert empty["submit_to_first_fill_ms"] is None
+    assert empty["actual_notional"] is None

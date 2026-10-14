@@ -810,6 +810,7 @@ class AutomatedKrakenTrader:
             raise RuntimeError("Live order blocked: an exchange order is already open.")
 
         self.client.validate_market_order(symbol, side, quantity)
+        validated_at_ms = time.time_ns() // 1_000_000
         if self.kill_switch.active():
             raise RuntimeError("Live order blocked: emergency stop is active.")
         base_balance_before = KrakenBalanceValuator.asset_total(
@@ -823,12 +824,23 @@ class AutomatedKrakenTrader:
             self.live_session_id, client_order_id, symbol, side, quantity,
             LIMITED_LIVE_MAX_SESSION_ORDERS, base_balance_before,
         )
+        self.live_order_journal.record_live_execution_event(
+            client_order_id, "validated", validated_at_ms,
+            bid=float(ticker["bid"]) if ticker.get("bid") else None,
+            ask=float(ticker["ask"]) if ticker.get("ask") else None,
+        )
+        self.live_order_journal.record_live_execution_event(
+            client_order_id, "intent_recorded", time.time_ns() // 1_000_000,
+        )
 
         # Count before submission so an ambiguous network failure cannot retry automatically.
         self.live_order_attempts += 1
 
         order_id = ""
         try:
+            self.live_order_journal.record_live_execution_event(
+                client_order_id, "submission_started", time.time_ns() // 1_000_000,
+            )
             order = self.client.create_market_order(
                 symbol,
                 side,
@@ -840,6 +852,10 @@ class AutomatedKrakenTrader:
                 raise RuntimeError(
                     "Kraken order response has no exchange ID; reconcile before retrying."
                 )
+            self.live_order_journal.record_live_execution_event(
+                client_order_id, "acknowledged", time.time_ns() // 1_000_000,
+                exchange_order_id=order_id,
+            )
             order = self.client.fetch_order(order_id, symbol)
             filled = self._filled_quantity(order)
             amount = order.get("amount") if isinstance(order, dict) else None
@@ -865,8 +881,19 @@ class AutomatedKrakenTrader:
             self.live_order_journal.update_live_order(
                 client_order_id, "uncertain", order_id,
             )
+            try:
+                self.live_order_journal.record_live_execution_event(
+                    client_order_id, "submission_uncertain", time.time_ns() // 1_000_000,
+                    exchange_order_id=order_id,
+                )
+            except Exception:
+                pass  # The durable uncertain intent is the safety boundary.
             raise
 
+        self.live_order_journal.record_live_execution_event(
+            client_order_id, "order_observed", time.time_ns() // 1_000_000,
+            exchange_order_id=order_id,
+        )
         self.live_order_journal.update_live_order(
             client_order_id, "observed", order_id,
         )

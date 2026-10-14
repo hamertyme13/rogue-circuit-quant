@@ -1043,6 +1043,121 @@ class InvestmentLedger:
                 "SELECT * FROM live_fills ORDER BY timestamp_ms, trade_id"
             ).fetchall()
 
+    def record_live_execution_event(
+        self, client_order_id: str, event_type: str, occurred_at_ms: int,
+        *, bid: float | None = None, ask: float | None = None,
+        exchange_order_id: str = "",
+    ):
+        allowed = {
+            "validated", "intent_recorded", "submission_started",
+            "acknowledged", "order_observed", "submission_uncertain",
+        }
+        if event_type not in allowed or not isinstance(occurred_at_ms, int) or occurred_at_ms <= 0:
+            raise ValueError("Invalid live execution event.")
+        if any(
+            value is not None and (not isfinite(value) or value <= 0)
+            for value in (bid, ask)
+        ):
+            raise ValueError("Invalid live execution price snapshot.")
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            intent = conn.execute(
+                "SELECT order_id FROM live_order_intents WHERE client_order_id = ?",
+                (client_order_id,),
+            ).fetchone()
+            if intent is None:
+                raise ValueError("Unknown live order intent.")
+            if exchange_order_id and intent["order_id"] and exchange_order_id != intent["order_id"]:
+                raise ValueError("Execution event exchange order ID does not match the intent.")
+            conn.execute(
+                """
+                INSERT INTO live_execution_events (
+                    client_order_id, event_type, occurred_at_ms, bid, ask, exchange_order_id
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (client_order_id, event_type, occurred_at_ms, bid, ask, exchange_order_id),
+            )
+
+    def live_execution_events(self, client_order_id: str | None = None):
+        with self._connect() as conn:
+            if client_order_id is None:
+                return conn.execute(
+                    "SELECT * FROM live_execution_events ORDER BY id"
+                ).fetchall()
+            return conn.execute(
+                "SELECT * FROM live_execution_events WHERE client_order_id = ? ORDER BY id",
+                (client_order_id,),
+            ).fetchall()
+
+    def live_execution_telemetry(self) -> list[dict]:
+        """Report observed execution timing and cost without inferring missing stages."""
+        with self._connect() as conn:
+            intents = conn.execute(
+                "SELECT * FROM live_order_intents ORDER BY created_at DESC"
+            ).fetchall()
+            events = conn.execute("SELECT * FROM live_execution_events ORDER BY id").fetchall()
+            fills = conn.execute("SELECT * FROM live_fills ORDER BY timestamp_ms, trade_id").fetchall()
+        events_by_order = {}
+        for event in events:
+            events_by_order.setdefault(event["client_order_id"], {})[event["event_type"]] = event
+        fills_by_order = {}
+        for fill in fills:
+            fills_by_order.setdefault(fill["client_order_id"], []).append(fill)
+
+        reports = []
+        for intent in intents:
+            order_events = events_by_order.get(intent["client_order_id"], {})
+            order_fills = fills_by_order.get(intent["client_order_id"], [])
+            def elapsed(start, end):
+                first = order_events.get(start)
+                last = order_events.get(end)
+                if first is None or last is None:
+                    return None
+                delta = last["occurred_at_ms"] - first["occurred_at_ms"]
+                return delta if delta >= 0 else None
+
+            submission = order_events.get("submission_started")
+            first_fill_ms = order_fills[0]["timestamp_ms"] if order_fills else None
+            fill_latency = (
+                first_fill_ms - submission["occurred_at_ms"]
+                if submission is not None and first_fill_ms is not None else None
+            )
+            if fill_latency is not None and fill_latency < 0:
+                fill_latency = None
+            filled_quantity = sum(fill["quantity"] for fill in order_fills)
+            actual_notional = sum(fill["quantity"] * fill["price"] for fill in order_fills)
+            fee_by_asset = {}
+            for fill in order_fills:
+                fee_by_asset[fill["fee_currency"]] = (
+                    fee_by_asset.get(fill["fee_currency"], 0.0) + fill["fee"]
+                )
+            validation = order_events.get("validated")
+            reports.append({
+                "client_order_id": intent["client_order_id"],
+                "exchange_order_id": intent["order_id"],
+                "symbol": intent["symbol"],
+                "side": intent["side"],
+                "journal_status": intent["status"],
+                "requested_quantity": intent["quantity"],
+                "observed_bid": validation["bid"] if validation else None,
+                "observed_ask": validation["ask"] if validation else None,
+                "event_times_ms": {
+                    name: event["occurred_at_ms"] for name, event in order_events.items()
+                },
+                "first_fill_time_ms": first_fill_ms,
+                "final_fill_time_ms": order_fills[-1]["timestamp_ms"] if order_fills else None,
+                "validation_to_submit_ms": elapsed("validated", "submission_started"),
+                "submit_to_ack_ms": elapsed("submission_started", "acknowledged"),
+                "submit_to_first_fill_ms": fill_latency,
+                "filled_quantity": filled_quantity,
+                "actual_notional": actual_notional if order_fills else None,
+                "average_fill_price": (
+                    actual_notional / filled_quantity if filled_quantity else None
+                ),
+                "fees_by_asset": fee_by_asset,
+            })
+        return reports
+
     def live_positions(self) -> list[dict]:
         with self._connect() as conn:
             rows = conn.execute(
@@ -1399,6 +1514,20 @@ class InvestmentLedger:
                     fee REAL NOT NULL,
                     fee_currency TEXT NOT NULL,
                     timestamp_ms INTEGER NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS live_execution_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    client_order_id TEXT NOT NULL REFERENCES live_order_intents(client_order_id),
+                    event_type TEXT NOT NULL,
+                    occurred_at_ms INTEGER NOT NULL,
+                    bid REAL,
+                    ask REAL,
+                    exchange_order_id TEXT NOT NULL DEFAULT '',
+                    UNIQUE (client_order_id, event_type)
                 )
                 """
             )
