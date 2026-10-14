@@ -222,6 +222,7 @@ class WebCommandCenter:
                 "live_candidates": [
                     report.as_dict() for report in live_candidates
                 ],
+                "live_positions": self.ledger.live_positions(),
                 "execution_safety": {
                     "mode": self.trader.mode,
                     "available_modes": sorted(EXECUTION_MODES),
@@ -900,6 +901,7 @@ class WebCommandCenter:
                 "balance_delta": None,
                 "movement_consistent": False,
                 "position_covered": False,
+                "fill_ingestion": "not_attempted",
                 "reason": "No Kraken order ID was recorded; manual review required.",
             }
             if intent["order_id"]:
@@ -968,6 +970,33 @@ class WebCommandCenter:
                                     result["fills_verified"] = abs(total - filled) < 1e-8
                                     if not isfinite(total) or not isfinite(base_fee) or base_fee < 0:
                                         result["fills_verified"] = False
+                                    if result["fills_verified"]:
+                                        try:
+                                            normalized_fills = []
+                                            for trade in trades:
+                                                fee = trade["fee"]
+                                                normalized_fills.append({
+                                                    "trade_id": trade["id"],
+                                                    "exchange_order_id": intent["order_id"],
+                                                    "symbol": intent["symbol"],
+                                                    "side": intent["side"],
+                                                    "quantity": trade["amount"],
+                                                    "price": trade["price"],
+                                                    "fee": fee["cost"],
+                                                    "fee_currency": normalized_asset(fee["currency"]),
+                                                    "timestamp_ms": trade["timestamp"],
+                                                })
+                                            inserted = self.ledger.record_live_fills(
+                                                intent["client_order_id"], normalized_fills
+                                            )
+                                            result["fill_ingestion"] = (
+                                                f"{inserted} new fill(s)" if inserted
+                                                else "already recorded"
+                                            )
+                                        except (KeyError, TypeError):
+                                            result["fill_ingestion"] = "incomplete fill metadata"
+                                        except ValueError as exc:
+                                            result["fill_ingestion"] = f"blocked: {exc}"
                         if result["fills_verified"] and filled > 0:
                             balance = self.client.fetch_balance()
                             base = intent["symbol"].split("/")[0]

@@ -1,5 +1,6 @@
 import json
 import sqlite3
+from math import isfinite
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -969,6 +970,129 @@ class InvestmentLedger:
                 (client_order_id,),
             ).fetchall()
 
+    def record_live_fills(self, client_order_id: str, fills: list[dict]) -> int:
+        """Atomically ingest verified order-linked fills, never paper trades."""
+        if not fills:
+            return 0
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            intent = conn.execute(
+                "SELECT * FROM live_order_intents WHERE client_order_id = ?",
+                (client_order_id,),
+            ).fetchone()
+            if intent is None or not intent["order_id"]:
+                raise ValueError("A known exchange order intent is required.")
+            inserted = 0
+            for fill in fills:
+                trade_id = str(fill.get("trade_id") or "")
+                amount = float(fill["quantity"])
+                price = float(fill["price"])
+                fee = float(fill["fee"])
+                timestamp = int(fill["timestamp_ms"])
+                fee_currency = str(fill["fee_currency"])
+                base, quote = intent["symbol"].split("/")[:2]
+                if not (
+                    trade_id and fill.get("exchange_order_id") == intent["order_id"]
+                    and fill.get("symbol") == intent["symbol"]
+                    and fill.get("side") == intent["side"]
+                    and fee_currency in {base, quote}
+                    and all(isfinite(value) for value in (amount, price, fee))
+                    and amount > 0 and price > 0 and fee >= 0 and timestamp > 0
+                ):
+                    raise ValueError("Live fill does not match the journaled order.")
+                values = (
+                    trade_id, client_order_id, intent["order_id"], intent["symbol"],
+                    intent["side"], amount, price, fee, fee_currency, timestamp,
+                )
+                existing = conn.execute(
+                    "SELECT * FROM live_fills WHERE trade_id = ?", (trade_id,)
+                ).fetchone()
+                if existing is not None:
+                    columns = (
+                        "trade_id", "client_order_id", "exchange_order_id", "symbol",
+                        "side", "quantity", "price", "fee", "fee_currency",
+                        "timestamp_ms",
+                    )
+                    if tuple(existing[column] for column in columns) != values:
+                        raise ValueError("Trade ID conflicts with an existing live fill.")
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO live_fills (
+                        trade_id, client_order_id, exchange_order_id, symbol,
+                        side, quantity, price, fee, fee_currency, timestamp_ms
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    values,
+                )
+                inserted += 1
+            filled_amount = conn.execute(
+                "SELECT COALESCE(SUM(quantity), 0) FROM live_fills WHERE client_order_id = ?",
+                (client_order_id,),
+            ).fetchone()[0]
+            if filled_amount > float(intent["quantity"]) + 1e-8:
+                raise ValueError("Live fills exceed the journaled order quantity.")
+            self._calculate_live_positions(conn.execute(
+                "SELECT * FROM live_fills ORDER BY timestamp_ms, trade_id"
+            ).fetchall())
+            return inserted
+
+    def live_fills(self):
+        with self._connect() as conn:
+            return conn.execute(
+                "SELECT * FROM live_fills ORDER BY timestamp_ms, trade_id"
+            ).fetchall()
+
+    def live_positions(self) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM live_fills ORDER BY timestamp_ms, trade_id"
+            ).fetchall()
+        return self._calculate_live_positions(rows)
+
+    @staticmethod
+    def _calculate_live_positions(rows) -> list[dict]:
+        positions = {}
+        for fill in rows:
+            symbol = fill["symbol"]
+            base, quote = symbol.split("/")[:2]
+            position = positions.setdefault(symbol, {
+                "symbol": symbol, "asset": base, "quote_asset": quote,
+                "quantity": 0.0, "cost_basis": 0.0, "realized_pnl": 0.0,
+                "base_fees": 0.0, "quote_fees": 0.0, "fill_count": 0,
+            })
+            quantity = float(fill["quantity"])
+            fee = float(fill["fee"])
+            if fill["side"] == "buy":
+                acquired = quantity - (fee if fill["fee_currency"] == base else 0)
+                if acquired <= 0:
+                    raise ValueError("Base-asset fee consumes the entire live fill.")
+                position["quantity"] += acquired
+                position["cost_basis"] += quantity * fill["price"] + (
+                    fee if fill["fee_currency"] == quote else 0
+                )
+            else:
+                removed = quantity + (fee if fill["fee_currency"] == base else 0)
+                if removed > position["quantity"] + 1e-8:
+                    raise ValueError("Live sell exceeds Circuit Alpha-owned quantity.")
+                basis = position["cost_basis"] * removed / position["quantity"]
+                proceeds = quantity * fill["price"] - (
+                    fee if fill["fee_currency"] == quote else 0
+                )
+                position["realized_pnl"] += proceeds - basis
+                position["quantity"] = max(0.0, position["quantity"] - removed)
+                position["cost_basis"] = max(0.0, position["cost_basis"] - basis)
+            fee_key = "base_fees" if fill["fee_currency"] == base else "quote_fees"
+            position[fee_key] += fee
+            position["fill_count"] += 1
+        return [
+            {**position, "average_entry_price": (
+                position["cost_basis"] / position["quantity"]
+                if position["quantity"] > 0 else 0.0
+            )}
+            for position in positions.values()
+        ]
+
     @staticmethod
     def _live_order_block_reason(conn, session_id, max_session_orders):
         rows = conn.execute(
@@ -1260,6 +1384,22 @@ class InvestmentLedger:
                 """
                 CREATE INDEX IF NOT EXISTS live_order_reconciliation_events_intent
                 ON live_order_reconciliation_events (client_order_id, id)
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS live_fills (
+                    trade_id TEXT PRIMARY KEY,
+                    client_order_id TEXT NOT NULL REFERENCES live_order_intents(client_order_id),
+                    exchange_order_id TEXT NOT NULL,
+                    symbol TEXT NOT NULL,
+                    side TEXT NOT NULL,
+                    quantity REAL NOT NULL,
+                    price REAL NOT NULL,
+                    fee REAL NOT NULL,
+                    fee_currency TEXT NOT NULL,
+                    timestamp_ms INTEGER NOT NULL
+                )
                 """
             )
 

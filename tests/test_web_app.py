@@ -185,10 +185,10 @@ def test_reconciliation_verifies_order_linked_fills_and_balance_coverage(tmp_pat
         balance = 0.02
         trades = [
             {"id": "trade-1", "order": "kraken-1", "symbol": "BTC/USD",
-             "side": "buy", "amount": 0.004,
+             "side": "buy", "amount": 0.004, "price": 100, "timestamp": 1000,
              "fee": {"currency": "USD", "cost": 0.01}},
             {"id": "trade-2", "order": "kraken-1", "symbol": "BTC/USD",
-             "side": "buy", "amount": 0.006,
+             "side": "buy", "amount": 0.006, "price": 100, "timestamp": 2000,
              "fee": {"currency": "USD", "cost": 0.01}},
         ]
 
@@ -213,12 +213,16 @@ def test_reconciliation_verifies_order_linked_fills_and_balance_coverage(tmp_pat
     assert report["base_balance_before"] == 0.01
     assert report["balance_delta"] == pytest.approx(0.01)
     assert report["movement_consistent"] is True
+    assert report["fill_ingestion"] == "2 new fill(s)"
+    assert center.ledger.live_positions()[0]["quantity"] == pytest.approx(0.01)
+    assert center.ledger.live_positions()[0]["cost_basis"] == pytest.approx(1.02)
     assert center.ledger.latest_live_order_checks()[0]["fills_verified"] == 1
     assert center.ledger.live_order_block_reason("new-session", 2)
 
     center.client.balance = 0.002
     report = center.reconcile_live_orders()["orders"][0]
     assert report["fills_verified"] is True
+    assert report["fill_ingestion"] == "already recorded"
     assert report["position_covered"] is False
     assert report["movement_consistent"] is False
 
@@ -235,6 +239,7 @@ def test_reconciliation_verifies_order_linked_fills_and_balance_coverage(tmp_pat
     report = center.reconcile_live_orders()["orders"][0]
     assert report["fills_verified"] is True
     assert report["movement_consistent"] is True
+    assert report["fill_ingestion"].startswith("blocked:")
 
     center.client.trades = [
         {key: value for key, value in trade.items() if key != "fee"}
