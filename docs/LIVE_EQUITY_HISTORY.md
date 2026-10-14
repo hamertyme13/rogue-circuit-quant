@@ -13,6 +13,10 @@ The ledger request includes the full second containing the balance observation.
 Any returned entry later than that observation rejects the checkpoint instead
 of silently omitting the last fractional second. This is still not an atomic
 balance-and-ledger read; an event not returned by Kraken cannot be ruled out.
+The app reads balances again after ledger paging and discards the checkpoint if
+any asset total or available balance changed. An exchange request failure also
+discards it. Equal before/after balances do not prove that no activity occurred
+between reads, so this remains advisory evidence only.
 
 Only USD/ZUSD deposits and withdrawals are treated as external cash flows.
 Trade entries are not external flows. Transfers, adjustments, staking entries,

@@ -388,10 +388,14 @@ class WebCommandCenter:
             # Include the entire observation second; later events fail checkpoint validation.
             end = (observed_at_ms + 999) // 1000 + 1
             entries = self.client.fetch_ledger_entries(start, end)
+            final_balance = self.client.fetch_balance()
+            self.trader.live_risk_engine.assert_balance_unchanged(
+                snapshot, final_balance,
+            )
         except Exception as exc:
             raise RuntimeError(
                 "Kraken equity history check is unavailable; verify account access, "
-                "ledger permission, quotes, and open orders."
+                "ledger permission, quotes, open orders, and balance stability."
             ) from exc
         self.ledger.record_live_equity_check(
             observed_at_ms=observed_at_ms,

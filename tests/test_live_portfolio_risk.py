@@ -59,6 +59,33 @@ def test_live_risk_rejects_stale_or_unpriced_kraken_assets(tmp_path):
                        balance, now_ms=now)
 
 
+def test_equity_checkpoint_balance_recheck_uses_normalized_totals_and_free(tmp_path):
+    ledger = InvestmentLedger(tmp_path / "ledger.sqlite3")
+    engine = LivePortfolioRiskEngine()
+    balance = {
+        "total": {"USD": 10, "XXBT": 0.01},
+        "free": {"USD": 9, "XXBT": 0.01},
+    }
+    now = time_ns() // 1_000_000
+    snapshot = engine.collect(
+        Client({"BTC/USD": {"bid": 100, "timestamp": now}}),
+        ledger, balance, now_ms=now,
+    )
+    engine.assert_balance_unchanged(snapshot, {
+        "total": {"ZUSD": 10, "BTC": 0.01},
+        "free": {"ZUSD": 9, "BTC": 0.01},
+    })
+    for changed in (
+        {"total": {"USD": 11, "BTC": 0.01}, "free": {"USD": 9, "BTC": 0.01}},
+        {"total": {"USD": 10, "BTC": 0.01}, "free": {"USD": 8, "BTC": 0.01}},
+        {"total": {"USD": 10}, "free": {"USD": 9}},
+    ):
+        with pytest.raises(ValueError, match="changed"):
+            engine.assert_balance_unchanged(snapshot, changed)
+    with pytest.raises(ValueError, match="unavailable"):
+        engine.assert_balance_unchanged(snapshot, {})
+
+
 def test_live_sell_requires_bot_owned_fill_and_free_balance(tmp_path):
     ledger = InvestmentLedger(tmp_path / "ledger.sqlite3")
     ledger.begin_live_order("session", "ca-buy", "BTC/USD", "buy", 0.02, 2)

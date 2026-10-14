@@ -111,6 +111,25 @@ class LivePortfolioRiskEngine:
             "drawdown_percent": None,
         }
 
+    def assert_balance_unchanged(self, snapshot: dict, balance: dict) -> None:
+        """Reject a read-only checkpoint if Kraken balances moved during ledger paging."""
+        if (
+            not isinstance(balance, dict)
+            or not isinstance(balance.get("total"), dict)
+            or not isinstance(balance.get("free"), dict)
+        ):
+            raise ValueError("Kraken account balances are unavailable after ledger paging.")
+        for field, source in (("total_by_asset", "total"), ("free_by_asset", "free")):
+            expected = snapshot.get(field)
+            if not isinstance(expected, dict):
+                raise ValueError("Initial Kraken balance snapshot is incomplete.")
+            current = self._normalize_balances(balance[source])
+            if any(
+                abs(current.get(asset, 0.0) - expected.get(asset, 0.0)) > 1e-12
+                for asset in current.keys() | expected.keys()
+            ):
+                raise ValueError("Kraken account balances changed during equity check.")
+
     def evaluate(
         self, client, ledger, balance: dict, symbol: str, side: str,
         quantity: float, reference_price: float,

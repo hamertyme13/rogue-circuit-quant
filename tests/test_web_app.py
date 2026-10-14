@@ -41,7 +41,10 @@ def test_explicit_kraken_equity_check_records_only_complete_history(tmp_path, mo
     center.client = client
     monkeypatch.setattr(
         center.trader.live_risk_engine, "collect",
-        lambda *args: {"observed_at_ms": observed, "equity_usd": 100, "cash_usd": 100},
+        lambda *args: {
+            "observed_at_ms": observed, "equity_usd": 100, "cash_usd": 100,
+            "total_by_asset": {"USD": 100}, "free_by_asset": {"USD": 100},
+        },
     )
     monkeypatch.setattr(center, "state", lambda: {"live_equity_history": center.ledger.live_equity_history()})
     with pytest.raises(RuntimeError, match="history check is unavailable"):
@@ -78,7 +81,10 @@ def test_equity_check_covers_fractional_observation_second_and_rejects_later_eve
     center.client = client
     monkeypatch.setattr(
         center.trader.live_risk_engine, "collect",
-        lambda *args: {"observed_at_ms": observed, "equity_usd": 110, "cash_usd": 110},
+        lambda *args: {
+            "observed_at_ms": observed, "equity_usd": 110, "cash_usd": 110,
+            "total_by_asset": {"USD": 110}, "free_by_asset": {"USD": 110},
+        },
     )
     monkeypatch.setattr(center, "state", lambda: {"live_equity_history": center.ledger.live_equity_history()})
     center.check_live_equity_history()
@@ -88,6 +94,47 @@ def test_equity_check_covers_fractional_observation_second_and_rejects_later_eve
     with pytest.raises(ValueError, match="timestamp is inconsistent"):
         center.check_live_equity_history()
     assert center.ledger.live_equity_history()["check_count"] == 1
+
+
+@pytest.mark.parametrize("second_balance", [
+    {"total": {"USD": 101}, "free": {"USD": 101}},
+    {"total": {"USD": 100}, "free": {"USD": 99}},
+    None,
+])
+def test_equity_check_discards_checkpoint_if_balances_move_during_ledger_read(
+    tmp_path, monkeypatch, second_balance,
+):
+    center = WebCommandCenter(
+        tmp_path / "ledger.sqlite3", tmp_path / "vault.json", tmp_path / "vault.key",
+    )
+    observed = time_ns() // 1_000_000
+
+    class Client:
+        reads = 0
+
+        def fetch_balance(self):
+            self.reads += 1
+            return (
+                {"total": {"USD": 100}, "free": {"USD": 100}}
+                if self.reads == 1 else second_balance
+            )
+
+        def fetch_ledger_entries(self, start, end):
+            return []
+
+    client = Client()
+    center.client = client
+    monkeypatch.setattr(
+        center.trader.live_risk_engine, "collect",
+        lambda *args: {
+            "observed_at_ms": observed, "equity_usd": 100, "cash_usd": 100,
+            "total_by_asset": {"USD": 100}, "free_by_asset": {"USD": 100},
+        },
+    )
+    with pytest.raises(RuntimeError, match="history check is unavailable"):
+        center.check_live_equity_history()
+    assert client.reads == 2
+    assert center.ledger.live_equity_history()["check_count"] == 0
 
 
 def test_live_readiness_blocks_prior_session_order_intent(tmp_path):
