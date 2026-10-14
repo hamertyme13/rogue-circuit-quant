@@ -9,6 +9,11 @@ ledger endpoint returns up to 50 entries per page and supports cursor paging;
 the client rejects errors, repeated IDs/cursors, and windows exceeding its
 20-page safety bound.
 
+The ledger request includes the full second containing the balance observation.
+Any returned entry later than that observation rejects the checkpoint instead
+of silently omitting the last fractional second. This is still not an atomic
+balance-and-ledger read; an event not returned by Kraken cannot be ruled out.
+
 Only USD/ZUSD deposits and withdrawals are treated as external cash flows.
 Trade entries are not external flows. Transfers, adjustments, staking entries,
 non-USD deposits/withdrawals, malformed values, and missing previously seen

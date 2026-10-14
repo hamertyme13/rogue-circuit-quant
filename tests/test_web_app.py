@@ -54,6 +54,42 @@ def test_explicit_kraken_equity_check_records_only_complete_history(tmp_path, mo
     assert result["live_equity_history"]["risk_authoritative"] is False
 
 
+def test_equity_check_covers_fractional_observation_second_and_rejects_later_event(tmp_path, monkeypatch):
+    center = WebCommandCenter(
+        tmp_path / "ledger.sqlite3", tmp_path / "vault.json", tmp_path / "vault.key",
+    )
+    observed = 100_001_500
+
+    class Client:
+        event_time = 100_001.234
+
+        def fetch_balance(self):
+            return {"total": {"USD": 110}, "free": {"USD": 110}}
+
+        def fetch_ledger_entries(self, start, end):
+            assert start < self.event_time < end
+            assert end >= 100_003
+            return [{
+                "id": "L-deposit", "type": "deposit", "asset": "ZUSD",
+                "amount": "10", "time": self.event_time,
+            }]
+
+    client = Client()
+    center.client = client
+    monkeypatch.setattr(
+        center.trader.live_risk_engine, "collect",
+        lambda *args: {"observed_at_ms": observed, "equity_usd": 110, "cash_usd": 110},
+    )
+    monkeypatch.setattr(center, "state", lambda: {"live_equity_history": center.ledger.live_equity_history()})
+    center.check_live_equity_history()
+    assert center.ledger.live_equity_history()["external_flow_count"] == 1
+
+    client.event_time = 100_001.8
+    with pytest.raises(ValueError, match="timestamp is inconsistent"):
+        center.check_live_equity_history()
+    assert center.ledger.live_equity_history()["check_count"] == 1
+
+
 def test_live_readiness_blocks_prior_session_order_intent(tmp_path):
     center = WebCommandCenter(
         tmp_path / "ledger.sqlite3",

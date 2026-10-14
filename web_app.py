@@ -385,7 +385,9 @@ class WebCommandCenter:
             observed_at_ms = snapshot["observed_at_ms"]
             first = self.ledger.live_equity_history()["first_observed_at_ms"]
             start = max(1, (first // 1000 - 1) if first else (observed_at_ms // 1000 - 86_400))
-            entries = self.client.fetch_ledger_entries(start, observed_at_ms // 1000)
+            # Include the entire observation second; later events fail checkpoint validation.
+            end = (observed_at_ms + 999) // 1000 + 1
+            entries = self.client.fetch_ledger_entries(start, end)
         except Exception as exc:
             raise RuntimeError(
                 "Kraken equity history check is unavailable; verify account access, "
