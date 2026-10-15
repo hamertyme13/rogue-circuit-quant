@@ -417,5 +417,9 @@ Versioned Momentum configurations now register at Research, with immutable
 identity and append-only stage history. New Shadow samples carry the version
 hash, and candidate checks do not reuse another configuration's evidence.
 Only reviewed Backtested status or suspension can be recorded; out-of-sample
-and higher promotion gates remain future work. Limited Live remains locked.
+and higher promotion gates remain future work. A manual two-fold chronological
+walk-forward diagnostic now records out-of-sample metrics and versioned
+provenance, but cannot promote a version. It uses only a short closed-candle
+window and is not enough evidence for live eligibility. Limited Live remains
+locked.
 See `docs/STRATEGY_PROMOTION.md`.

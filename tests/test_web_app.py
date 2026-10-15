@@ -1,12 +1,15 @@
 from web_app import WebCommandCenter
 import threading
+import math
 import pytest
+import pandas as pd
 from dataclasses import replace
 from time import time_ns
 
 from ai.strategy_analysis import StrategyDecision
 from live.trader import StrategyPerformanceSnapshot, TradeCycleEvent
 from optimization.result import OptimizationResult
+from validation.walk_forward import WalkForwardValidator
 
 
 def test_limited_live_cycle_rechecks_readiness(tmp_path):
@@ -18,6 +21,57 @@ def test_limited_live_cycle_rechecks_readiness(tmp_path):
     center.trader.set_execution_mode("limited_live")
     with pytest.raises(RuntimeError, match="Live trading is locked"):
         center.run_one_cycle()
+
+
+def test_manual_walk_forward_uses_closed_candles_and_never_promotes(tmp_path):
+    center = WebCommandCenter(
+        tmp_path / "ledger.sqlite3", tmp_path / "vault.json", tmp_path / "vault.key",
+    )
+    center.trader.symbols = ["BTC/USD"]
+    frame = pd.DataFrame({
+        "timestamp": pd.date_range("2026-01-01", periods=241, freq="5min"),
+        "close": [100 + 8 * math.sin(index / 5) for index in range(241)],
+    })
+    center.trader._fetch_market_frame = lambda symbol: frame
+
+    class FixedOptimizer:
+        def optimize(self, train):
+            return [OptimizationResult(
+                fast_ema=10, slow_ema=30, rsi_period=10,
+                buy_rsi=55, sell_rsi=45, trades=5,
+                win_rate=0.5, net_profit=1, drawdown=0.1,
+            )]
+
+    center.walk_forward_validator = WalkForwardValidator(optimizer=FixedOptimizer())
+    center.state = lambda: {"walk_forward_reports": center.ledger.walk_forward_reports()}
+    result = center.run_walk_forward_validation({"symbol": "BTC/USD"})
+    report = result["walk_forward_reports"][0]["report"]
+    assert report["data_end"] == frame.iloc[-2]["timestamp"].tz_localize("UTC").isoformat()
+    assert report["promotion_eligible"] is False
+    assert {row["stage"] for row in center.ledger.strategy_versions()} == {"RESEARCH"}
+    assert center.trader.mode == "paper"
+    assert len(center.run_walk_forward_validation({"symbol": "BTC/USD"})["walk_forward_reports"]) == 1
+    assert center.walk_forward_lock.acquire(blocking=False)
+    try:
+        with pytest.raises(RuntimeError, match="already running"):
+            center.run_walk_forward_validation({"symbol": "BTC/USD"})
+    finally:
+        center.walk_forward_lock.release()
+
+
+def test_manual_walk_forward_rejects_incomplete_candles_without_saving(tmp_path):
+    center = WebCommandCenter(
+        tmp_path / "ledger.sqlite3", tmp_path / "vault.json", tmp_path / "vault.key",
+    )
+    center.trader.symbols = ["BTC/USD"]
+    center.trader._fetch_market_frame = lambda symbol: pd.DataFrame({
+        "timestamp": pd.date_range("2026-01-01", periods=100, freq="5min"),
+        "close": [100] * 100,
+    })
+    with pytest.raises(ValueError, match="closed candles"):
+        center.run_walk_forward_validation({"symbol": "BTC/USD"})
+    assert center.ledger.walk_forward_reports() == []
+    assert center.ledger.strategy_versions() == []
 
 
 def test_explicit_kraken_equity_check_records_only_complete_history(tmp_path, monkeypatch):

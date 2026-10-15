@@ -14,6 +14,15 @@ from config import (
 
 class StrategyOptimizer:
 
+    def search_space(self) -> dict:
+        return {
+            "fast_emas": list(FAST_EMAS),
+            "slow_emas": list(SLOW_EMAS),
+            "rsi_periods": list(RSI_PERIODS),
+            "buy_rsi_levels": list(BUY_RSI_LEVELS),
+            "sell_rsi_levels": list(SELL_RSI_LEVELS),
+        }
+
     def optimize(self, df):
 
         results = []

@@ -117,6 +117,38 @@ function render(state) {
     ["resolved_shadow_samples"],
     ["created_at", shortDate],
   ]);
+  const walkForwardSelect = document.getElementById("walk-forward-symbol");
+  const selectedMarket = walkForwardSelect.value;
+  walkForwardSelect.replaceChildren();
+  (state.service.symbols || []).filter((symbol) => symbol.endsWith("/USD")).forEach((symbol) => {
+    const option = document.createElement("option");
+    option.value = symbol;
+    option.textContent = symbol;
+    walkForwardSelect.appendChild(option);
+  });
+  if ([...walkForwardSelect.options].some((option) => option.value === selectedMarket)) {
+    walkForwardSelect.value = selectedMarket;
+  }
+  document.getElementById("walk-forward-button").disabled = !walkForwardSelect.options.length;
+  const walkForwardReports = state.walk_forward_reports || [];
+  renderRows("walk-forward-table", walkForwardReports.map((item) => ({
+    symbol: item.symbol,
+    window: `${shortDate(item.report.data_start)} - ${shortDate(item.report.data_end)}`,
+    folds: item.report.summary.evaluated_folds,
+    trades: item.report.summary.closed_trades,
+    average: item.report.summary.mean_test_return_fraction,
+    drawdown: item.report.summary.worst_test_drawdown_fraction,
+    status: item.report.status,
+  })), [
+    ["symbol"], ["window"], ["folds"], ["trades"],
+    ["average", (value) => value == null ? "Inconclusive" : ratio(value)],
+    ["drawdown", (value) => value == null ? "Inconclusive" : ratio(value)],
+    ["status"],
+  ]);
+  const latestWalkForward = walkForwardReports[0]?.report;
+  document.getElementById("walk-forward-detail").textContent = latestWalkForward
+    ? `${latestWalkForward.symbol} | ${latestWalkForward.folds.map((fold) => `Fold ${fold.fold}: ${fold.status}, ${fold.version_hash?.slice(0, 10) || "no version"}`).join(" | ")} | No promotion granted`
+    : "No validation recorded.";
   renderRows("alerts-table", state.alerts, [
     ["level"],
     ["message"],
@@ -662,6 +694,9 @@ function bindActions() {
   });
   bindAction("use-target-button", "Switching", () => post("/api/kraken/use-target"));
   bindAction("scan-markets-button", "Analyzing", () => post("/api/markets/scan", scanPayload()));
+  bindAction("walk-forward-button", "Validating", () => post("/api/research/walk-forward", {
+    symbol: document.getElementById("walk-forward-symbol").value,
+  }));
   bindAction("save-mode-button", "Applying", () => post("/api/trading/mode", modePayload()));
 }
 

@@ -134,8 +134,7 @@ class Portfolio:
         price: float,
     ):
 
-        if symbol:
-            self.market_prices[symbol] = float(price)
+        self.market_prices[symbol] = float(price)
     
     def account_value(self):
 

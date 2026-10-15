@@ -367,6 +367,73 @@ class InvestmentLedger:
                 (version_hash,),
             ).fetchall()]
 
+    def record_walk_forward_report(self, report: dict) -> int:
+        """Persist immutable, no-order validation evidence without changing stage."""
+        if (
+            not isinstance(report, dict)
+            or report.get("validator_version") != "walk-forward-v1"
+            or report.get("promotion_eligible") is not False
+            or report.get("status") not in {"EVALUATED", "INCONCLUSIVE"}
+            or not isinstance(report.get("symbol"), str)
+            or not report["symbol"].endswith("/USD")
+            or not isinstance(report.get("data_hash"), str)
+            or len(report["data_hash"]) != 64
+            or not isinstance(report.get("configuration_hash"), str)
+            or len(report["configuration_hash"]) != 64
+            or not isinstance(report.get("folds"), list)
+            or not report["folds"]
+        ):
+            raise ValueError("Walk-forward report is incomplete or unsafe.")
+        encoded = json.dumps(report, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            for fold in report["folds"]:
+                version_hash = fold.get("version_hash")
+                if version_hash and conn.execute(
+                    "SELECT 1 FROM strategy_versions WHERE version_hash = ?",
+                    (version_hash,),
+                ).fetchone() is None:
+                    raise ValueError("Walk-forward strategy version is not registered.")
+            existing = conn.execute(
+                """
+                SELECT id, report_json FROM walk_forward_reports
+                WHERE symbol = ? AND validator_version = ? AND data_hash = ?
+                  AND configuration_hash = ?
+                """,
+                (report["symbol"], report["validator_version"], report["data_hash"],
+                 report["configuration_hash"]),
+            ).fetchone()
+            if existing is not None:
+                if existing["report_json"] != encoded:
+                    raise ValueError("Walk-forward report changed for identical data.")
+                return existing["id"]
+            cursor = conn.execute(
+                """
+                INSERT INTO walk_forward_reports (
+                    symbol, validator_version, data_hash, configuration_hash,
+                    report_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (report["symbol"], report["validator_version"], report["data_hash"],
+                 report["configuration_hash"], encoded, self._now()),
+            )
+            return cursor.lastrowid
+
+    def walk_forward_reports(self, limit: int = 20) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT id, symbol, report_json, created_at
+                FROM walk_forward_reports ORDER BY id DESC LIMIT ?
+                """,
+                (limit,),
+            ).fetchall()
+        return [
+            {"id": row["id"], "symbol": row["symbol"],
+             "created_at": row["created_at"], "report": json.loads(row["report_json"])}
+            for row in rows
+        ]
+
     def add_alert(
         self,
         level: str,
@@ -1793,6 +1860,20 @@ class InvestmentLedger:
                     reason TEXT NOT NULL,
                     evidence_json TEXT NOT NULL,
                     created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS walk_forward_reports (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    symbol TEXT NOT NULL,
+                    validator_version TEXT NOT NULL,
+                    data_hash TEXT NOT NULL,
+                    configuration_hash TEXT NOT NULL,
+                    report_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL,
+                    UNIQUE(symbol, validator_version, data_hash, configuration_hash)
                 )
                 """
             )

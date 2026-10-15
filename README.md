@@ -157,6 +157,10 @@ Strategy configurations now have immutable identities and read-only promotion
 history in the command center. Shadow evidence is attributed to its exact
 configuration; older unversioned evidence cannot qualify a new one. See
 `docs/STRATEGY_PROMOTION.md`.
+Trading Records also has a manual, read-only walk-forward diagnostic for a
+selected USD market. It tests two chronological unseen windows using closed
+Kraken candles and records the results without promoting a strategy or
+unlocking live trading.
 
 Opportunity alerts mean a symbol passed the configured signal and backtest
 filters. They are not profit guarantees.

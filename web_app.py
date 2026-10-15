@@ -5,7 +5,7 @@ from dataclasses import asdict
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from threading import RLock, Timer
+from threading import Lock, RLock, Timer
 from urllib.parse import urlparse
 
 from accounting.ledger import InvestmentLedger
@@ -81,6 +81,7 @@ from notifications.channels import NotificationRouter
 from security.auth import TokenAuth
 from security.credentials import CredentialVault
 from security.deployment import resolve_mode
+from validation.walk_forward import WalkForwardValidator
 
 
 ROOT = Path(__file__).resolve().parent
@@ -99,7 +100,9 @@ class WebCommandCenter:
 
         self.lock = RLock()
         self.trading_lock = RLock()
+        self.walk_forward_lock = Lock()
         self.ledger = InvestmentLedger(ledger_path)
+        self.walk_forward_validator = WalkForwardValidator()
         self.auth = TokenAuth(APP_AUTH_TOKEN)
         self.deployment_mode = resolve_mode(APP_DEPLOYMENT_MODE)
         self.credential_vault = CredentialVault(
@@ -282,6 +285,7 @@ class WebCommandCenter:
                     for row in self.ledger.strategy_performance()
                 ],
                 "strategy_versions": self.ledger.strategy_versions(),
+                "walk_forward_reports": self.ledger.walk_forward_reports(),
                 "alerts": [
                     self._row_dict(row)
                     for row in self.ledger.alerts()
@@ -1310,6 +1314,31 @@ class WebCommandCenter:
         state["message"] = message
         return state
 
+    def run_walk_forward_validation(self, payload):
+        """Explicit public-candle research run; no trading or stage promotion."""
+        self._assert_writable()
+        symbol = str(payload.get("symbol", "")).upper()
+        if symbol not in self.trader.symbols or not symbol.endswith("/USD"):
+            raise ValueError("Select an active USD market for validation.")
+        if not self.walk_forward_lock.acquire(blocking=False):
+            raise RuntimeError("A walk-forward validation is already running.")
+        try:
+            frame = self.trader._fetch_market_frame(symbol)
+            report = self.walk_forward_validator.evaluate(
+                symbol, frame.iloc[:-1].copy(),
+            )
+            for fold in report["folds"]:
+                if fold.get("identity"):
+                    self.ledger.register_strategy_version(fold["identity"])
+            self.ledger.record_walk_forward_report(report)
+        finally:
+            self.walk_forward_lock.release()
+        state = self.state()
+        state["message"] = (
+            f"{symbol} walk-forward diagnostic recorded; strategy promotion and live trading remain locked."
+        )
+        return state
+
     def live_readiness(
         self,
         target_asset: dict | None = None,
@@ -2175,6 +2204,8 @@ class RogueCircuitRequestHandler(BaseHTTPRequestHandler):
                 data = APP_STATE.use_target_symbol()
             elif parsed.path == "/api/markets/scan":
                 data = APP_STATE.scan_market_opportunities(payload)
+            elif parsed.path == "/api/research/walk-forward":
+                data = APP_STATE.run_walk_forward_validation(payload)
             elif parsed.path == "/api/trading/run-once":
                 data = APP_STATE.run_one_cycle_response()
             elif parsed.path == "/api/trading/mode":
