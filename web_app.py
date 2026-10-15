@@ -10,6 +10,7 @@ from urllib.parse import urlparse
 
 from accounting.ledger import InvestmentLedger
 from accounting.valuation import KrakenBalanceValuator
+from ai.strategy_analysis import StrategyDecision
 from analytics.chart_data import ChartDataBuilder
 from config import (
     ALLOW_LIVE_TRADING,
@@ -280,6 +281,7 @@ class WebCommandCenter:
                     self._row_dict(row)
                     for row in self.ledger.strategy_performance()
                 ],
+                "strategy_versions": self.ledger.strategy_versions(),
                 "alerts": [
                     self._row_dict(row)
                     for row in self.ledger.alerts()
@@ -466,7 +468,7 @@ class WebCommandCenter:
                 item["symbol"]
                 for item in readiness["candidate_validation"]
                 if item["eligible"]
-            }
+            } & set(readiness["strategy_promoted_symbols"])
         else:
             eligible_symbols = set()
 
@@ -825,10 +827,16 @@ class WebCommandCenter:
         )
 
     def _live_candidates(self, health_by_symbol=None):
+        versions = {
+            symbol: decision.identity()["version_hash"]
+            for symbol, decision in self.trader.decisions.items()
+            if isinstance(decision, StrategyDecision)
+        }
         return self.live_candidate_evaluator.evaluate(
             self.trader.symbols,
             health_by_symbol or self._market_health(),
             self.ledger.shadow_observations(),
+            strategy_versions=versions,
         )
 
     def _allocation_status(self):
@@ -1094,6 +1102,17 @@ class WebCommandCenter:
             events = self.trader.run_once()
 
         with self.lock:
+            version_by_symbol = {}
+            for event in events:
+                decision = self.trader.decisions.get(event.symbol)
+                if not isinstance(decision, StrategyDecision):
+                    continue
+                identity = decision.identity()
+                if identity["name"] != event.strategy:
+                    continue
+                version_by_symbol[event.symbol] = self.ledger.register_strategy_version(
+                    identity
+                )
             self.paper_events.extend(events)
             if self.trader.mode == PAPER:
                 expected = set(self.trader.symbols)
@@ -1222,6 +1241,7 @@ class WebCommandCenter:
                         cost_rate=costs / notional if notional else 0.0,
                         reason=event.reason,
                         preview_version=SHADOW_EXCHANGE_PREVIEW_VERSION,
+                        strategy_version_hash=version_by_symbol.get(event.symbol),
                     )
 
                 if event.executed:
@@ -1324,6 +1344,21 @@ class WebCommandCenter:
                 "No selected market has passed the per-market promotion gate."
             )
 
+        reviewed_versions = {
+            row["version_hash"] for row in self.ledger.strategy_versions()
+            if row["stage"] in {"LIMITED_LIVE_CANDIDATE", "LIMITED_LIVE"}
+        }
+        strategy_promoted_symbols = {
+            report.symbol for report in eligible_candidates
+            if isinstance(self.trader.decisions.get(report.symbol), StrategyDecision)
+            and self.trader.decisions[report.symbol].identity()["version_hash"]
+            in reviewed_versions
+        }
+        if not strategy_promoted_symbols:
+            reasons.append(
+                "No current strategy configuration has passed promotion review."
+            )
+
         if not self.deployment_mode.live_trading_allowed:
             reasons.append("Deployment mode does not allow live trading.")
 
@@ -1361,6 +1396,7 @@ class WebCommandCenter:
             "live_orders_enabled": ALLOW_LIVE_TRADING,
             "target_ready_for_paper": target_asset["ready_for_paper"],
             "eligible_candidate_count": len(eligible_candidates),
+            "strategy_promoted_symbols": sorted(strategy_promoted_symbols),
             "candidate_validation": [
                 report.as_dict() for report in candidate_reports
             ],

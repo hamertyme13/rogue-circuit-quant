@@ -4,7 +4,9 @@ import pytest
 from dataclasses import replace
 from time import time_ns
 
+from ai.strategy_analysis import StrategyDecision
 from live.trader import StrategyPerformanceSnapshot, TradeCycleEvent
+from optimization.result import OptimizationResult
 
 
 def test_limited_live_cycle_rechecks_readiness(tmp_path):
@@ -790,6 +792,15 @@ def test_shadow_cycle_records_actionable_buy_without_opportunity_label(tmp_path)
         tmp_path / "vault.key",
     )
     center.trader.set_execution_mode("shadow")
+    center.trader.decisions["BTC/USD"] = StrategyDecision(
+        result=OptimizationResult(
+            fast_ema=10, slow_ema=30, rsi_period=14, buy_rsi=60,
+            sell_rsi=40, trades=12, win_rate=0.6, net_profit=2,
+            drawdown=0.05,
+        ),
+        score=1.0,
+        rationale="Test configuration.",
+    )
     center.trader.last_order_previews["BTC/USD"] = {
         "valid": True,
         "notional": 5.0,
@@ -819,6 +830,15 @@ def test_shadow_cycle_records_actionable_buy_without_opportunity_label(tmp_path)
     assert rows[0]["valid"] == 1
     assert rows[0]["preview_version"] == 2
     assert rows[0]["cost_rate"] == 0.01
+    assert rows[0]["strategy_version_hash"] == center.trader.decisions["BTC/USD"].identity()["version_hash"]
+    assert center.ledger.strategy_versions()[0]["stage"] == "RESEARCH"
+    assert "No current strategy configuration" in " ".join(center.live_readiness()["reasons"])
+    assert center.state()["strategy_versions"][0]["version_hash"] == rows[0]["strategy_version_hash"]
+    center.ledger.resolve_shadow_observations("BTC/USD", 51_000)
+    center.trader.symbols = ["BTC/USD"]
+    assert center._live_candidates()[0].resolved_samples == 1
+    center.trader.decisions["BTC/USD"].result.fast_ema = 11
+    assert center._live_candidates()[0].resolved_samples == 0
 
 
 def test_shadow_hold_does_not_record_stale_order_preview(tmp_path):

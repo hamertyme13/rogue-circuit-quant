@@ -410,3 +410,12 @@ The explicit Kraken check now also classifies matching known-ID orders through
 a deterministic state machine and saves append-only, deduplicated state events.
 Missing IDs, failed queries, and mismatches remain unknown or uncertain. The
 intent lock remains unchanged. See `docs/ORDER_RECONCILIATION.md`.
+
+## Strategy Promotion Registry Follow-Up
+
+Versioned Momentum configurations now register at Research, with immutable
+identity and append-only stage history. New Shadow samples carry the version
+hash, and candidate checks do not reuse another configuration's evidence.
+Only reviewed Backtested status or suspension can be recorded; out-of-sample
+and higher promotion gates remain future work. Limited Live remains locked.
+See `docs/STRATEGY_PROMOTION.md`.

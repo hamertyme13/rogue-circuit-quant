@@ -187,6 +187,7 @@ def test_legacy_shadow_rows_remain_visible_but_do_not_pass_new_gate(tmp_path):
     ).evaluate(rows)
     assert len(rows) == 1
     assert rows[0]["preview_version"] == 0
+    assert rows[0]["strategy_version_hash"] is None
     assert report.resolved_samples == 0
     assert report.passed is False
 

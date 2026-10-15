@@ -153,6 +153,10 @@ enable or test real orders. See `docs/LIVE_PORTFOLIO_RISK.md` for the remaining
 prerequisite and accounting rules.
 The separate, explicit Kraken equity-history check is described in
 `docs/LIVE_EQUITY_HISTORY.md`; its observed change is not yet a live risk metric.
+Strategy configurations now have immutable identities and read-only promotion
+history in the command center. Shadow evidence is attributed to its exact
+configuration; older unversioned evidence cannot qualify a new one. See
+`docs/STRATEGY_PROMOTION.md`.
 
 Opportunity alerts mean a symbol passed the configured signal and backtest
 filters. They are not profit guarantees.

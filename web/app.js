@@ -109,6 +109,14 @@ function render(state) {
     ["drawdown", ratio],
     ["trades"],
   ]);
+  renderRows("strategy-versions-table", state.strategy_versions || [], [
+    ["name"],
+    ["model_version"],
+    ["version_hash", (value) => value.slice(0, 12)],
+    ["stage"],
+    ["resolved_shadow_samples"],
+    ["created_at", shortDate],
+  ]);
   renderRows("alerts-table", state.alerts, [
     ["level"],
     ["message"],

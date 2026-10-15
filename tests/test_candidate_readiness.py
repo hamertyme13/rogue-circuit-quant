@@ -80,3 +80,21 @@ def test_candidate_requires_versioned_preview_evidence():
     )[0]
     assert report.eligible is False
     assert report.resolved_samples == 0
+
+
+def test_candidate_does_not_inherit_evidence_from_another_strategy_version():
+    rows = [
+        {**_observation("BTC/USD"), "strategy_version_hash": "old"}
+        for _ in range(5)
+    ]
+    rows.append({**_observation("BTC/USD"), "strategy_version_hash": "current"})
+    report = LiveCandidateEvaluator().evaluate(
+        ["BTC/USD"], {"BTC/USD": _health("BTC/USD")}, rows,
+        strategy_versions={"BTC/USD": "current"},
+    )[0]
+    assert report.resolved_samples == 1
+    assert report.eligible is False
+    assert LiveCandidateEvaluator().evaluate(
+        ["BTC/USD"], {"BTC/USD": _health("BTC/USD")}, rows,
+        strategy_versions={},
+    )[0].resolved_samples == 0

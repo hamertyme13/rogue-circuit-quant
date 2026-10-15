@@ -2,6 +2,7 @@ from dataclasses import dataclass
 
 from optimization.result import OptimizationResult
 from strategies.momentum import MomentumStrategy
+from live.strategy_registry import strategy_identity
 
 
 @dataclass
@@ -10,6 +11,15 @@ class StrategyDecision:
     result: OptimizationResult
     score: float
     rationale: str
+
+    def identity(self) -> dict:
+        return strategy_identity("Momentum", "momentum-v1", {
+            "fast_ema": self.result.fast_ema,
+            "slow_ema": self.result.slow_ema,
+            "rsi_period": self.result.rsi_period,
+            "buy_rsi": self.result.buy_rsi,
+            "sell_rsi": self.result.sell_rsi,
+        })
 
     def build_strategy(self):
         return MomentumStrategy(

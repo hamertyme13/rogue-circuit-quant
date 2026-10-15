@@ -34,12 +34,19 @@ class LiveCandidateEvaluator:
         self.min_average_net_return = float(min_average_net_return)
         self.evidence_window = int(evidence_window)
 
-    def evaluate(self, symbols, health_by_symbol, observations):
+    def evaluate(
+        self, symbols, health_by_symbol, observations,
+        strategy_versions: dict[str, str] | None = None,
+    ):
         rows_by_symbol = {}
         for row in observations:
             item = dict(row)
             if not item.get("resolved_at") or item.get("preview_version") != SHADOW_EXCHANGE_PREVIEW_VERSION:
                 continue
+            if strategy_versions is not None:
+                current_version = strategy_versions.get(item["symbol"])
+                if not current_version or item.get("strategy_version_hash") != current_version:
+                    continue
             rows_by_symbol.setdefault(str(item["symbol"]), []).append(item)
 
         reports = []

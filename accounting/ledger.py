@@ -5,6 +5,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
+from live.strategy_registry import BACKTESTED, RESEARCH, SUSPENDED, strategy_identity
+
 
 DEPOSIT = "DEPOSIT"
 WITHDRAWAL = "WITHDRAWAL"
@@ -242,6 +244,129 @@ class InvestmentLedger:
 
             return cursor.lastrowid
 
+    def register_strategy_version(self, identity: dict) -> str:
+        """Record an immutable configuration once; never promote it automatically."""
+        verified = strategy_identity(
+            identity["name"], identity["model_version"], identity["parameters"],
+        )
+        if identity.get("version_hash") != verified["version_hash"]:
+            raise ValueError("Strategy version hash does not match its parameters.")
+        version_hash = verified["version_hash"]
+        parameters_json = json.dumps(
+            verified["parameters"], sort_keys=True, separators=(",", ":"),
+            allow_nan=False,
+        )
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT * FROM strategy_versions WHERE version_hash = ?",
+                (version_hash,),
+            ).fetchone()
+            if row is not None:
+                if (
+                    row["name"], row["model_version"], row["parameters_json"]
+                ) != (
+                    verified["name"], verified["model_version"], parameters_json
+                ):
+                    raise ValueError("Registered strategy identity changed.")
+                return version_hash
+            conn.execute(
+                """
+                INSERT INTO strategy_versions (
+                    version_hash, name, model_version, parameters_json, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (version_hash, verified["name"], verified["model_version"],
+                 parameters_json, self._now()),
+            )
+            conn.execute(
+                """
+                INSERT INTO strategy_promotion_events (
+                    version_hash, stage, reason, evidence_json, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (version_hash, RESEARCH, "Configuration first observed.", "{}", self._now()),
+            )
+        return version_hash
+
+    def record_strategy_stage(
+        self, version_hash: str, stage: str, reason: str, evidence: dict,
+    ) -> None:
+        """Allow only reviewed backtest status or suspension in this sprint."""
+        if stage not in {BACKTESTED, SUSPENDED}:
+            raise ValueError("This strategy stage is not yet available for promotion.")
+        if not isinstance(reason, str) or not reason.strip():
+            raise ValueError("A promotion reason is required.")
+        if not isinstance(evidence, dict):
+            raise ValueError("Structured strategy evidence is required.")
+        evidence_json = json.dumps(evidence, sort_keys=True, allow_nan=False)
+        if stage == BACKTESTED:
+            required = {"trades", "net_profit", "max_drawdown", "source"}
+            if not required.issubset(evidence) or evidence["source"] != "backtest":
+                raise ValueError("Backtest provenance and metrics are required.")
+            if (
+                type(evidence["trades"]) is not int or evidence["trades"] <= 0
+                or any(
+                    type(evidence[key]) not in {int, float}
+                    or not isfinite(evidence[key])
+                    for key in ("net_profit", "max_drawdown")
+                )
+                or not 0 <= evidence["max_drawdown"] <= 1
+            ):
+                raise ValueError("Backtest metrics are invalid.")
+        with self._connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            previous = conn.execute(
+                """
+                SELECT stage FROM strategy_promotion_events
+                WHERE version_hash = ? ORDER BY id DESC LIMIT 1
+                """,
+                (version_hash,),
+            ).fetchone()
+            if previous is None:
+                raise ValueError("Strategy version is not registered.")
+            if stage == BACKTESTED and previous["stage"] != RESEARCH:
+                raise ValueError("Only Research versions can enter Backtested review.")
+            if stage == SUSPENDED and previous["stage"] == SUSPENDED:
+                raise ValueError("Strategy version is already suspended.")
+            conn.execute(
+                """
+                INSERT INTO strategy_promotion_events (
+                    version_hash, stage, reason, evidence_json, created_at
+                ) VALUES (?, ?, ?, ?, ?)
+                """,
+                (version_hash, stage, reason.strip(), evidence_json, self._now()),
+            )
+
+    def strategy_versions(self) -> list[dict]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT v.*, e.stage, e.reason AS stage_reason, e.created_at AS stage_at,
+                    (SELECT COUNT(*) FROM shadow_observations s
+                     WHERE s.strategy_version_hash = v.version_hash
+                       AND s.resolved_at IS NOT NULL) AS resolved_shadow_samples
+                FROM strategy_versions v
+                JOIN strategy_promotion_events e ON e.id = (
+                    SELECT id FROM strategy_promotion_events
+                    WHERE version_hash = v.version_hash ORDER BY id DESC LIMIT 1
+                )
+                ORDER BY v.created_at DESC, v.version_hash
+                """
+            ).fetchall()
+        return [dict(row) for row in rows]
+
+    def strategy_promotion_events(self, version_hash: str) -> list[dict]:
+        with self._connect() as conn:
+            return [dict(row) for row in conn.execute(
+                """
+                SELECT version_hash, stage, reason, evidence_json, created_at
+                FROM strategy_promotion_events WHERE version_hash = ?
+                ORDER BY id
+                """,
+                (version_hash,),
+            ).fetchall()]
+
     def add_alert(
         self,
         level: str,
@@ -353,20 +478,31 @@ class InvestmentLedger:
         cost_rate: float,
         reason: str = "",
         preview_version: int = 0,
+        strategy_version_hash: str | None = None,
     ):
         with self._connect() as conn:
+            if strategy_version_hash is not None:
+                version = conn.execute(
+                    "SELECT name FROM strategy_versions WHERE version_hash = ?",
+                    (strategy_version_hash,),
+                ).fetchone()
+                if version is None:
+                    raise ValueError("Shadow strategy version is not registered.")
+                if version["name"] != strategy:
+                    raise ValueError("Shadow strategy name does not match its version.")
             cursor = conn.execute(
                 """
                 INSERT INTO shadow_observations (
                     symbol, action, strategy, confidence, entry_price,
                     quantity, valid, cost_rate, reason, created_at,
-                    preview_version
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    preview_version, strategy_version_hash
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     symbol, action.upper(), strategy, float(confidence),
                     float(entry_price), float(quantity), int(valid),
                     float(cost_rate), reason, self._now(), int(preview_version),
+                    strategy_version_hash,
                 ),
             )
             return cursor.lastrowid
@@ -782,7 +918,7 @@ class InvestmentLedger:
                 SELECT symbol, action, strategy, confidence, entry_price,
                        exit_price, quantity, valid, cost_rate, gross_return,
                        net_return, reason, created_at, resolved_at,
-                       preview_version
+                       preview_version, strategy_version_hash
                 FROM shadow_observations
                 ORDER BY created_at DESC, id DESC
                 LIMIT ?
@@ -1618,7 +1754,8 @@ class InvestmentLedger:
                     reason TEXT NOT NULL,
                     created_at TEXT NOT NULL,
                     resolved_at TEXT,
-                    preview_version INTEGER NOT NULL DEFAULT 0
+                    preview_version INTEGER NOT NULL DEFAULT 0,
+                    strategy_version_hash TEXT
                 )
                 """
             )
@@ -1632,6 +1769,33 @@ class InvestmentLedger:
                     "ALTER TABLE shadow_observations "
                     "ADD COLUMN preview_version INTEGER NOT NULL DEFAULT 0"
                 )
+            if "strategy_version_hash" not in columns:
+                conn.execute(
+                    "ALTER TABLE shadow_observations ADD COLUMN strategy_version_hash TEXT"
+                )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS strategy_versions (
+                    version_hash TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    model_version TEXT NOT NULL,
+                    parameters_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS strategy_promotion_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    version_hash TEXT NOT NULL REFERENCES strategy_versions(version_hash),
+                    stage TEXT NOT NULL,
+                    reason TEXT NOT NULL,
+                    evidence_json TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                )
+                """
+            )
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS live_order_intents (
