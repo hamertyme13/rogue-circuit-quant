@@ -5,6 +5,7 @@ import pytest
 import pandas as pd
 from dataclasses import replace
 from time import time_ns
+from types import SimpleNamespace
 
 from ai.strategy_analysis import StrategyDecision
 from live.trader import StrategyPerformanceSnapshot, TradeCycleEvent
@@ -21,6 +22,66 @@ def test_limited_live_cycle_rechecks_readiness(tmp_path):
     center.trader.set_execution_mode("limited_live")
     with pytest.raises(RuntimeError, match="Live trading is locked"):
         center.run_one_cycle()
+
+
+def test_read_only_live_account_check_never_submits_order(tmp_path):
+    center = WebCommandCenter(
+        tmp_path / "ledger.sqlite3", tmp_path / "vault.json", tmp_path / "vault.key",
+    )
+    reads = []
+
+    class ReadOnlyClient:
+        has_credentials = True
+
+        def fetch_balance(self):
+            reads.append("balance")
+            return {"total": {"USD": 10}, "free": {"USD": 10}}
+
+        def fetch_open_orders(self):
+            reads.append("open_orders")
+            return []
+
+    center.client = ReadOnlyClient()
+    center.trader.execution_safety.inspect_permissions = lambda client: SimpleNamespace(
+        checked=True, safe_for_live=True, message="Permissions verified.",
+    )
+    result = center.check_live_account_readiness()["account_check"]
+    assert reads == ["balance", "open_orders", "balance"]
+    assert result["permissions_safe"] is True
+    assert result["account_stable"] is True
+    assert result["equity_usd"] == 10
+    assert result["ready"] is False
+    assert any("baselines" in reason for reason in result["reasons"])
+    assert center.trader.mode == "paper"
+
+
+def test_read_only_live_account_check_rejects_changed_balance(tmp_path):
+    center = WebCommandCenter(
+        tmp_path / "ledger.sqlite3", tmp_path / "vault.json", tmp_path / "vault.key",
+    )
+
+    class ChangingClient:
+        has_credentials = True
+        reads = 0
+
+        def fetch_balance(self):
+            self.reads += 1
+            cash = 10 if self.reads == 1 else 9
+            return {"total": {"USD": cash}, "free": {"USD": cash}}
+
+        def fetch_open_orders(self):
+            return []
+
+    center.client = ChangingClient()
+    center.trader.execution_safety.inspect_permissions = lambda client: SimpleNamespace(
+        checked=True, safe_for_live=True, message="Permissions verified.",
+    )
+    result = center.check_live_account_readiness()["account_check"]
+    assert result["account_checked"] is True
+    assert result["account_stable"] is False
+    assert result["equity_usd"] is None
+    assert result["ready"] is False
+    assert center.ledger.live_risk_decisions() == []
 
 
 def test_manual_walk_forward_uses_closed_candles_and_never_promotes(tmp_path):

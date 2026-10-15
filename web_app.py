@@ -442,6 +442,58 @@ class WebCommandCenter:
         state["message"] = status["message"]
         return state
 
+    def check_live_account_readiness(self):
+        """Inspect Kraken account state without validating or submitting an order."""
+        readiness = self.live_readiness()
+        report = {
+            "ready": False,
+            "permissions_checked": False,
+            "permissions_safe": False,
+            "account_checked": False,
+            "account_stable": False,
+            "observed_at_ms": None,
+            "equity_usd": None,
+            "free_cash_usd": None,
+            "reasons": list(readiness["reasons"]),
+            "message": "Read-only account check; no order was validated or submitted.",
+        }
+        if not self.client.has_credentials:
+            return {"account_check": report}
+        try:
+            permissions = self.trader.execution_safety.inspect_permissions(self.client)
+            report["permissions_checked"] = permissions.checked
+            report["permissions_safe"] = permissions.safe_for_live
+            self.kraken_permission_status = {
+                **self.kraken_permission_status,
+                "checked": permissions.checked,
+                "safe_for_live": permissions.safe_for_live,
+                "message": (
+                    permissions.message if permissions.checked
+                    else "Kraken API permissions could not be verified."
+                ),
+            }
+            report["reasons"] = list(self.live_readiness()["reasons"])
+        except Exception:
+            report["reasons"].append("Kraken API permissions could not be verified.")
+        try:
+            balance = self.client.fetch_balance()
+            snapshot = self.trader.live_risk_engine.collect(
+                self.client, self.ledger, balance,
+            )
+            report["account_checked"] = True
+            self.trader.live_risk_engine.assert_balance_unchanged(
+                snapshot, self.client.fetch_balance(),
+            )
+            report["observed_at_ms"] = snapshot["observed_at_ms"]
+            report["equity_usd"] = snapshot["equity_usd"]
+            report["free_cash_usd"] = snapshot["free_cash_usd"]
+            report["account_stable"] = True
+        except Exception:
+            report["reasons"].append(
+                "Kraken balances, open orders, quotes, or balance stability could not be verified."
+            )
+        return {"account_check": report}
+
     def set_execution_mode(self, payload):
 
         self._assert_writable()
@@ -2194,6 +2246,8 @@ class RogueCircuitRequestHandler(BaseHTTPRequestHandler):
                 data = APP_STATE.store_credentials(payload)
             elif parsed.path == "/api/kraken/check":
                 data = APP_STATE.check_kraken_connection()
+            elif parsed.path == "/api/kraken/check-live-account":
+                data = APP_STATE.check_live_account_readiness()
             elif parsed.path == "/api/kraken/reconcile-orders":
                 data = APP_STATE.reconcile_live_orders()
             elif parsed.path == "/api/kraken/check-equity-history":

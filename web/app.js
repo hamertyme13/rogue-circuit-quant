@@ -679,6 +679,20 @@ function bindActions() {
   bindAction("save-schedule-button", "Saving", () => post("/api/schedule/daily-paper", dailySchedulePayload()));
   bindAction("save-credentials-button", "Encrypting", saveCredentials);
   bindAction("check-kraken-button", "Checking", () => post("/api/kraken/check"));
+  bindAction("check-live-account-button", "Checking", async () => {
+    const { account_check: check } = await request("/api/kraken/check-live-account", {
+      method: "POST", body: "{}",
+    });
+    const detail = [
+      `Permissions: ${check.permissions_checked ? (check.permissions_safe ? "verified" : "unsafe") : "unavailable"}`,
+      `Account: ${check.account_stable ? "stable read" : "unverified"}`,
+      check.account_stable ? `Equity ${money(check.equity_usd)}, free USD ${money(check.free_cash_usd)}` : null,
+      ...check.reasons,
+      check.message,
+    ].filter(Boolean).join(" | ");
+    document.getElementById("live-account-check-detail").textContent = detail;
+    setStatus("Read-only check complete; live trading remains locked", "success");
+  });
   bindAction("check-live-orders-button", "Checking", async () => {
     const result = await request("/api/kraken/reconcile-orders", { method: "POST", body: "{}" });
     document.getElementById("live-order-check-detail").textContent = result.orders.length

@@ -25,3 +25,11 @@ not yet available, so these metrics remain unavailable and every Limited Live
 risk decision is blocked. This is an explicit remaining prerequisite to any
 controlled live experiment, not a setting to bypass. Kraken can still be
 managed directly outside Circuit Alpha.
+
+The Trading Stage's **Check Live Readiness** button makes an explicit read-only
+account check. It inspects API permissions, fetches account balances and
+account-wide open orders, values holdings with fresh USD quotes, and re-reads
+balances to detect changes during the check. It reports unavailable checks as
+blockers. It does not record a risk baseline, validate an order, submit an
+order, change execution mode, or unlock Limited Live. A stable pair of reads
+is not an atomic Kraken account snapshot.
