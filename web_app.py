@@ -55,6 +55,7 @@ from config import (
 from exchange.client import KrakenClient
 from live.bot_service import TradingBotService
 from live.daily_scheduler import DailyPaperScheduler
+from live.equity_scheduler import EquityCheckScheduler
 from live.candidate_readiness import LiveCandidateEvaluator
 from live.market_selection import DiversifiedMarketSelector
 from live.market_health import MarketHealthEngine
@@ -101,6 +102,7 @@ class WebCommandCenter:
         self.lock = RLock()
         self.trading_lock = RLock()
         self.walk_forward_lock = Lock()
+        self.equity_check_lock = Lock()
         self.ledger = InvestmentLedger(ledger_path)
         self.walk_forward_validator = WalkForwardValidator()
         self.auth = TokenAuth(APP_AUTH_TOKEN)
@@ -183,6 +185,12 @@ class WebCommandCenter:
             settings_loader=self._daily_schedule_settings,
         )
         self.daily_scheduler.start(initial_delay_seconds=5)
+        self.equity_scheduler = EquityCheckScheduler(
+            enabled_loader=lambda: self.ledger.get_setting("auto_equity_enabled", "0") == "1",
+            last_observed_loader=lambda: self.ledger.live_equity_history()["latest_observed_at_ms"],
+            run_check=self._record_live_equity_check,
+        )
+        self.equity_scheduler.start()
         pending_shadow = int(self.ledger.get_setting(
             "pending_shadow_cycles", "0"
         ))
@@ -228,6 +236,7 @@ class WebCommandCenter:
                 ],
                 "live_positions": self.ledger.live_positions(),
                 "live_equity_history": self.ledger.live_equity_history(),
+                "equity_schedule": self.equity_scheduler.status(),
                 "live_equity_window": self.ledger.live_equity_window(),
                 "live_execution_telemetry": self.ledger.live_execution_telemetry(),
                 "live_risk_decisions": [
@@ -383,35 +392,58 @@ class WebCommandCenter:
     def check_live_equity_history(self):
         """Capture a read-only Kraken equity observation with a complete ledger window."""
         self._assert_writable()
-        try:
-            balance = self.client.fetch_balance()
-            snapshot = self.trader.live_risk_engine.collect(
-                self.client, self.ledger, balance,
-            )
-            observed_at_ms = snapshot["observed_at_ms"]
-            first = self.ledger.live_equity_history()["first_observed_at_ms"]
-            start = max(1, (first // 1000 - 1) if first else (observed_at_ms // 1000 - 86_400))
-            # Include the entire observation second; later events fail checkpoint validation.
-            end = (observed_at_ms + 999) // 1000 + 1
-            entries = self.client.fetch_ledger_entries(start, end)
-            final_balance = self.client.fetch_balance()
-            self.trader.live_risk_engine.assert_balance_unchanged(
-                snapshot, final_balance,
-            )
-        except Exception as exc:
-            raise RuntimeError(
-                "Kraken equity history check is unavailable; verify account access, "
-                "ledger permission, quotes, open orders, and balance stability."
-            ) from exc
-        self.ledger.record_live_equity_check(
-            observed_at_ms=observed_at_ms,
-            equity_usd=snapshot["equity_usd"],
-            cash_usd=snapshot["cash_usd"],
-            coverage_start_ms=start * 1000,
-            entries=entries,
-        )
+        self._record_live_equity_check()
         state = self.state()
         state["message"] = "Kraken equity checkpoint recorded; live risk remains locked."
+        return state
+
+    def _record_live_equity_check(self):
+        if not self.equity_check_lock.acquire(blocking=False):
+            raise RuntimeError("A Kraken equity check is already running.")
+        try:
+            try:
+                balance = self.client.fetch_balance()
+                snapshot = self.trader.live_risk_engine.collect(
+                    self.client, self.ledger, balance,
+                )
+                observed_at_ms = snapshot["observed_at_ms"]
+                first = self.ledger.live_equity_history()["first_observed_at_ms"]
+                start = max(1, (first // 1000 - 1) if first else (observed_at_ms // 1000 - 86_400))
+                # Include the entire observation second; later events fail checkpoint validation.
+                end = (observed_at_ms + 999) // 1000 + 1
+                entries = self.client.fetch_ledger_entries(start, end)
+                final_balance = self.client.fetch_balance()
+                self.trader.live_risk_engine.assert_balance_unchanged(
+                    snapshot, final_balance,
+                )
+            except Exception as exc:
+                raise RuntimeError(
+                    "Kraken equity history check is unavailable; verify account access, "
+                    "ledger permission, quotes, open orders, and balance stability."
+                ) from exc
+            self.ledger.record_live_equity_check(
+                observed_at_ms=observed_at_ms,
+                equity_usd=snapshot["equity_usd"],
+                cash_usd=snapshot["cash_usd"],
+                coverage_start_ms=start * 1000,
+                entries=entries,
+            )
+        finally:
+            self.equity_check_lock.release()
+
+    def set_auto_equity_checks(self, payload):
+        self._assert_writable()
+        enabled = payload.get("enabled")
+        if not isinstance(enabled, bool):
+            raise ValueError("Choose whether automatic equity checks are enabled.")
+        if enabled and not self.credential_vault.status()["kraken_configured"]:
+            raise RuntimeError("Connect Kraken before enabling equity checks.")
+        self.ledger.set_setting("auto_equity_enabled", int(enabled))
+        state = self.state()
+        state["message"] = (
+            "Read-only equity checks enabled; live trading remains locked."
+            if enabled else "Automatic equity checks disabled."
+        )
         return state
 
     def check_kraken_connection(self):
@@ -2252,6 +2284,8 @@ class RogueCircuitRequestHandler(BaseHTTPRequestHandler):
                 data = APP_STATE.reconcile_live_orders()
             elif parsed.path == "/api/kraken/check-equity-history":
                 data = APP_STATE.check_live_equity_history()
+            elif parsed.path == "/api/kraken/auto-equity":
+                data = APP_STATE.set_auto_equity_checks(payload)
             elif parsed.path == "/api/kraken/resolve-canceled-order":
                 data = APP_STATE.resolve_canceled_live_order(payload)
             elif parsed.path == "/api/kraken/use-target":

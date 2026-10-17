@@ -9,6 +9,15 @@ ledger endpoint returns up to 50 entries per page and supports cursor paging;
 the client rejects errors, repeated IDs/cursors, and windows exceeding its
 20-page safety bound.
 
+An opt-in **Collect read-only equity checks automatically** toggle uses the
+same validation path roughly every 55 minutes while the app is running. It is
+off by default, requires Kraken credentials in the vault, skips when the last
+successful checkpoint is recent, and waits at least five minutes before
+retrying a failed attempt. Manual and scheduled checks cannot overlap. Turning
+the toggle off stops future scheduled attempts; an already-running read may
+finish. Failed checks save no checkpoint. This collector makes no trade or
+order-validation request and does not change the `risk_authoritative` value.
+
 The ledger request includes the full second containing the balance observation.
 Any returned entry later than that observation rejects the checkpoint instead
 of silently omitting the last fractional second. This is still not an atomic

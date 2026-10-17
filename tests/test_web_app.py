@@ -24,6 +24,21 @@ def test_limited_live_cycle_rechecks_readiness(tmp_path):
         center.run_one_cycle()
 
 
+def test_auto_equity_checks_default_off_and_require_connected_vault(tmp_path):
+    center = WebCommandCenter(
+        tmp_path / "ledger.sqlite3", tmp_path / "vault.json", tmp_path / "vault.key",
+    )
+    assert center.state()["equity_schedule"]["enabled"] is False
+    with pytest.raises(RuntimeError, match="Connect Kraken"):
+        center.set_auto_equity_checks({"enabled": True})
+    center.credential_vault.store_kraken_credentials("key", "secret")
+    result = center.set_auto_equity_checks({"enabled": True})
+    assert result["equity_schedule"]["enabled"] is True
+    assert result["live_readiness"]["ready"] is False
+    assert center.ledger.live_equity_history()["check_count"] == 0
+    assert center.set_auto_equity_checks({"enabled": False})["equity_schedule"]["enabled"] is False
+
+
 def test_read_only_live_account_check_never_submits_order(tmp_path):
     center = WebCommandCenter(
         tmp_path / "ledger.sqlite3", tmp_path / "vault.json", tmp_path / "vault.key",

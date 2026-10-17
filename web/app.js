@@ -72,6 +72,7 @@ function render(state) {
   renderService(state);
   renderSystem(state);
   renderExecutionSafety(state.execution_safety, state.live_readiness, state.live_execution_telemetry || [], state.live_risk_decisions || [], state.live_equity_history || {}, state.live_equity_window || {});
+  renderEquitySchedule(state.equity_schedule || {});
   renderDailySchedule(state.daily_schedule || {});
   renderPaperRuntime(state.paper_runtime || {});
   document.getElementById("bot-symbols").textContent = state.service.symbols.join(", ");
@@ -293,6 +294,13 @@ function renderExecutionSafety(safety, readiness, telemetry, riskDecisions, equi
   document.getElementById("order-preview-detail").textContent = preview
     ? `${preview.symbol} ${preview.side.toUpperCase()} | ${money(preview.notional)} notional | ${money(preview.estimated_fee)} fee | ${money(preview.estimated_slippage)} slippage | ${preview.valid ? "VALID" : preview.reasons.join(" ")}`
     : "No shadow order preview yet.";
+}
+
+function renderEquitySchedule(schedule) {
+  document.getElementById("auto-equity-enabled").checked = Boolean(schedule.enabled);
+  document.getElementById("auto-equity-detail").textContent = schedule.enabled
+    ? `Read-only checks on; ${schedule.last_result || "waiting"} Live risk remains locked.`
+    : "Automatic checks are off.";
 }
 
 function renderServiceHealth(service) {
@@ -701,6 +709,16 @@ function bindActions() {
     setStatus(result.message, "success");
   });
   bindAction("check-live-equity-button", "Checking", () => post("/api/kraken/check-equity-history"));
+  document.getElementById("auto-equity-enabled").addEventListener("change", async (event) => {
+    const enabled = event.target.checked;
+    try {
+      await post("/api/kraken/auto-equity", { enabled });
+    } catch (error) {
+      event.target.checked = !enabled;
+      setStatus(error.message, "error");
+      showToast(error.message, "error");
+    }
+  });
   bindAction("resolve-canceled-order-button", "Reviewing", () => {
     const clientOrderId = document.getElementById("review-live-order").value;
     if (!clientOrderId || !window.confirm("Check Kraken now and resolve this order only if it is canceled or expired with zero fills?")) return;
