@@ -1,3 +1,5 @@
+from copy import deepcopy
+
 import pytest
 
 from accounting.ledger import InvestmentLedger
@@ -68,3 +70,73 @@ def test_shadow_evidence_must_reference_registered_version(tmp_path):
     ledger.resolve_shadow_observations("BTC/USD", 102)
     assert ledger.shadow_observations()[0]["strategy_version_hash"] == identity["version_hash"]
     assert ledger.strategy_versions()[0]["resolved_shadow_samples"] == 1
+
+
+def test_out_of_sample_review_requires_disjoint_versioned_evidence(tmp_path):
+    ledger = InvestmentLedger(tmp_path / "ledger.sqlite3")
+    identity = strategy_identity("Momentum", "momentum-v1", {"fast_ema": 10})
+    other = strategy_identity("Momentum", "momentum-v1", {"fast_ema": 11})
+    version_hash = ledger.register_strategy_version(identity)
+    ledger.register_strategy_version(other)
+    report_ids = []
+    reports = []
+    for index, day in enumerate((1, 5, 9)):
+        folds = []
+        for fold in (1, 2):
+            folds.append({
+                "fold": fold, "status": "EVALUATED", "version_hash": version_hash,
+                "test_start": f"2026-01-{day:02d}T0{fold}:00:00+00:00",
+                "test_end": f"2026-01-{day:02d}T0{fold}:30:00+00:00",
+                "out_of_sample": {
+                    "closed_trades": 2, "return_fraction": 0.01,
+                    "max_drawdown_fraction": 0.02,
+                },
+            })
+        report = {
+            "validator_version": "walk-forward-v1", "symbol": "BTC/USD",
+            "status": "EVALUATED", "promotion_eligible": False,
+            "data_hash": f"{index + 1:064x}", "configuration_hash": "a" * 64,
+            "folds": folds,
+        }
+        reports.append(report)
+        report_ids.append(ledger.record_walk_forward_report(report))
+    evidence = {"source": "walk_forward_review", "report_ids": report_ids}
+    with pytest.raises(ValueError, match="Backtested"):
+        ledger.record_strategy_stage(version_hash, "OUT_OF_SAMPLE", "reviewed", evidence)
+    ledger.record_strategy_stage(version_hash, "BACKTESTED", "Reviewed backtest", {
+        "source": "backtest", "trades": 12, "net_profit": 1.5, "max_drawdown": 0.05,
+    })
+    with pytest.raises(ValueError, match="unique"):
+        ledger.record_strategy_stage(version_hash, "OUT_OF_SAMPLE", "reviewed", {
+            "source": "walk_forward_review", "report_ids": [report_ids[0]] * 3,
+        })
+    overlap = deepcopy(reports[0])
+    overlap["data_hash"] = "f" * 64
+    overlap_id = ledger.record_walk_forward_report(overlap)
+    with pytest.raises(ValueError, match="not overlap"):
+        ledger.record_strategy_stage(version_hash, "OUT_OF_SAMPLE", "reviewed", {
+            "source": "walk_forward_review", "report_ids": report_ids[:2] + [overlap_id],
+        })
+    mismatched = deepcopy(reports[2])
+    mismatched["data_hash"] = "e" * 64
+    mismatched["folds"][0]["version_hash"] = other["version_hash"]
+    mismatch_id = ledger.record_walk_forward_report(mismatched)
+    with pytest.raises(ValueError, match="reviewed version"):
+        ledger.record_strategy_stage(version_hash, "OUT_OF_SAMPLE", "reviewed", {
+            "source": "walk_forward_review", "report_ids": report_ids[:2] + [mismatch_id],
+        })
+    inconclusive = deepcopy(reports[2])
+    inconclusive["data_hash"] = "d" * 64
+    inconclusive["status"] = "INCONCLUSIVE"
+    inconclusive_id = ledger.record_walk_forward_report(inconclusive)
+    with pytest.raises(ValueError, match="Inconclusive"):
+        ledger.record_strategy_stage(version_hash, "OUT_OF_SAMPLE", "reviewed", {
+            "source": "walk_forward_review", "report_ids": report_ids[:2] + [inconclusive_id],
+        })
+    ledger.record_strategy_stage(version_hash, "OUT_OF_SAMPLE", "Reviewed seven-day OOS evidence", evidence)
+    assert any(
+        row["version_hash"] == version_hash and row["stage"] == "OUT_OF_SAMPLE"
+        for row in ledger.strategy_versions()
+    )
+    with pytest.raises(ValueError, match="not yet available"):
+        ledger.record_strategy_stage(version_hash, "LIMITED_LIVE_CANDIDATE", "reviewed", {})

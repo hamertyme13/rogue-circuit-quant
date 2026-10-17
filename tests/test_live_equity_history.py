@@ -95,6 +95,31 @@ def test_missing_or_changed_prior_flow_blocks_new_checkpoint(tmp_path):
     assert ledger.live_equity_history()["check_count"] == 2
 
 
+def test_trade_ledger_events_are_immutable_and_must_reappear(tmp_path):
+    ledger = InvestmentLedger(tmp_path / "ledger.sqlite3")
+    trade = entry("L-trade", "trade", "ZUSD", -5, 1500)
+    ledger.record_live_equity_check(
+        observed_at_ms=1_000_000, equity_usd=100, cash_usd=100,
+        coverage_start_ms=900_000, entries=[],
+    )
+    ledger.record_live_equity_check(
+        observed_at_ms=2_000_000, equity_usd=100, cash_usd=95,
+        coverage_start_ms=999_000, entries=[trade],
+    )
+    with pytest.raises(ValueError, match="omitted a recorded account event"):
+        ledger.record_live_equity_check(
+            observed_at_ms=3_000_000, equity_usd=100, cash_usd=95,
+            coverage_start_ms=999_000, entries=[],
+        )
+    with pytest.raises(ValueError, match="event changed"):
+        ledger.record_live_equity_check(
+            observed_at_ms=3_000_000, equity_usd=100, cash_usd=95,
+            coverage_start_ms=999_000,
+            entries=[entry("L-trade", "trade", "ZUSD", -6, 1500)],
+        )
+    assert ledger.live_equity_history()["check_count"] == 2
+
+
 def test_sampled_window_adjusts_flows_but_never_authorizes_risk(tmp_path):
     ledger = InvestmentLedger(tmp_path / "ledger.sqlite3")
     hour = 3_600_000
@@ -112,6 +137,7 @@ def test_sampled_window_adjusts_flows_but_never_authorizes_risk(tmp_path):
     assert report["sampled_daily_loss_percent"] == pytest.approx(5)
     assert report["sampled_drawdown_percent"] == pytest.approx(5)
     assert report["risk_authoritative"] is False
+    assert "not atomic" in " ".join(report["authority_blockers"])
 
 
 def test_sampled_window_rejects_gaps_and_stale_checks(tmp_path):

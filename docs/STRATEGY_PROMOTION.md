@@ -13,11 +13,23 @@ The command center shows registered versions, stage, and attributed resolved
 Shadow sample count. Paper performance, Shadow results, and live positions
 remain separate.
 
-Stage changes are append-only. This sprint permits only explicit
-Research-to-Backtested recording with structured backtest provenance and
-metrics, or suspension. It does not expose a browser promotion control or
-permit Out-of-Sample, Paper, Shadow, or Limited Live promotion. Backtested is a
-record of reviewed evidence, not proof of future profit.
+Stage changes are append-only. Explicit Research-to-Backtested review requires
+structured backtest provenance and metrics. Backtested-to-Out-of-Sample review
+requires at least three distinct stored walk-forward reports for one market:
+every fold must evaluate the exact version, test windows cannot overlap, their
+combined span must reach seven days, at least ten closed test trades are
+required, aggregate test return must be positive, and no fold may exceed 10%
+drawdown. The reviewer supplies a reason and report IDs; optimizer ranking and
+new reports never promote a version automatically. This is a research milestone,
+not a guarantee of future profit. Suspension remains possible. Paper, Shadow,
+and Limited Live promotions are still unavailable; no browser promotion control
+is exposed.
+
+After separately recording a reviewed Backtested event, an operator can run
+`python -m scripts.review_out_of_sample --version-hash HASH --report-id ID1
+--report-id ID2 --report-id ID3 --reason "review notes" --confirm-review`.
+The command checks the stored reports again inside the ledger transaction; it
+does not call Kraken or enable another stage.
 
 ## Walk-Forward Diagnostics
 
@@ -35,12 +47,13 @@ hashes, and an explicit inconclusive status when a fold has no test trades.
 Identical reruns are idempotent; changed optimizer settings produce a different
 configuration hash. A result labeled EVALUATED is diagnostic, not a profit
 claim or promotion qualification: this is only about 20 hours of 5-minute
-history, with no broad regime coverage. Reports never change strategy stage,
-enable Limited Live, or place an order. See Kraken's
+history, with no broad regime coverage. Reports alone never change strategy
+stage, enable Limited Live, or place an order. See Kraken's
 [OHLC documentation](https://docs.kraken.com/api-reference/market-data/get-ohlc-data)
 for the incomplete last-candle rule.
 
 Limited Live readiness requires a reviewed current strategy version in addition
-to the existing market candidate gate. No version can reach that stage yet;
+to the existing market candidate gate. No version can reach the Limited Live
+candidate stage yet;
 the separate missing daily-loss/drawdown baseline and all other live locks
 remain in force. No real order is placed by this registry.

@@ -26,6 +26,9 @@ The app reads balances again after ledger paging and discards the checkpoint if
 any asset total or available balance changed. An exchange request failure also
 discards it. Equal before/after balances do not prove that no activity occurred
 between reads, so this remains advisory evidence only.
+New checkpoints also retain the ID, type, asset, amount, and time of trade
+ledger events. A later overlapping check rejects a missing or changed event,
+including a trade. Older checkpoints are not retroactively given this evidence.
 
 Only USD/ZUSD deposits and withdrawals are treated as external cash flows.
 Trade entries are not external flows. Transfers, adjustments, staking entries,

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from live.strategy_registry import BACKTESTED, RESEARCH, SUSPENDED, strategy_identity
+from live.strategy_registry import BACKTESTED, OUT_OF_SAMPLE, RESEARCH, SUSPENDED, strategy_identity
 
 
 DEPOSIT = "DEPOSIT"
@@ -292,8 +292,8 @@ class InvestmentLedger:
     def record_strategy_stage(
         self, version_hash: str, stage: str, reason: str, evidence: dict,
     ) -> None:
-        """Allow only reviewed backtest status or suspension in this sprint."""
-        if stage not in {BACKTESTED, SUSPENDED}:
+        """Append reviewed evidence; higher trading stages remain unavailable."""
+        if stage not in {BACKTESTED, OUT_OF_SAMPLE, SUSPENDED}:
             raise ValueError("This strategy stage is not yet available for promotion.")
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("A promotion reason is required.")
@@ -327,6 +327,10 @@ class InvestmentLedger:
                 raise ValueError("Strategy version is not registered.")
             if stage == BACKTESTED and previous["stage"] != RESEARCH:
                 raise ValueError("Only Research versions can enter Backtested review.")
+            if stage == OUT_OF_SAMPLE:
+                if previous["stage"] != BACKTESTED:
+                    raise ValueError("Only Backtested versions can enter Out-of-Sample review.")
+                self._validate_out_of_sample_review(conn, version_hash, evidence)
             if stage == SUSPENDED and previous["stage"] == SUSPENDED:
                 raise ValueError("Strategy version is already suspended.")
             conn.execute(
@@ -337,6 +341,54 @@ class InvestmentLedger:
                 """,
                 (version_hash, stage, reason.strip(), evidence_json, self._now()),
             )
+
+    @staticmethod
+    def _validate_out_of_sample_review(conn, version_hash: str, evidence: dict) -> None:
+        """Require distinct, chronologically separated evidence for this exact version."""
+        report_ids = evidence.get("report_ids")
+        if (
+            evidence.get("source") != "walk_forward_review"
+            or not isinstance(report_ids, list)
+            or len(report_ids) < 3
+            or any(type(item) is not int or item <= 0 for item in report_ids)
+            or len(set(report_ids)) != len(report_ids)
+        ):
+            raise ValueError("Out-of-Sample review needs at least three unique report IDs.")
+        rows = conn.execute(
+            f"SELECT id, report_json FROM walk_forward_reports WHERE id IN "
+            f"({','.join('?' for _ in report_ids)})",
+            report_ids,
+        ).fetchall()
+        if len(rows) != len(report_ids):
+            raise ValueError("An Out-of-Sample report is missing.")
+        windows = []
+        trade_count = 0
+        returns = []
+        symbols = set()
+        for row in rows:
+            report = json.loads(row["report_json"])
+            symbols.add(report["symbol"])
+            if report["status"] != "EVALUATED":
+                raise ValueError("Inconclusive walk-forward reports cannot be reviewed.")
+            for fold in report["folds"]:
+                if fold["status"] != "EVALUATED" or fold["version_hash"] != version_hash:
+                    raise ValueError("Every test fold must evaluate the reviewed version.")
+                metrics = fold["out_of_sample"]
+                trade_count += metrics["closed_trades"]
+                returns.append(metrics["return_fraction"])
+                if metrics["max_drawdown_fraction"] > 0.10:
+                    raise ValueError("Out-of-Sample drawdown exceeds the review limit.")
+                windows.append((datetime.fromisoformat(fold["test_start"]),
+                                datetime.fromisoformat(fold["test_end"])))
+        if len(symbols) != 1:
+            raise ValueError("Out-of-Sample reports must cover one market.")
+        windows.sort()
+        if any(left[1] >= right[0] for left, right in zip(windows, windows[1:])):
+            raise ValueError("Out-of-Sample test windows must not overlap.")
+        if (windows[-1][1] - windows[0][0]).days < 7:
+            raise ValueError("Out-of-Sample evidence must span at least seven days.")
+        if trade_count < 10 or sum(returns) <= 0:
+            raise ValueError("Out-of-Sample trades or aggregate return are insufficient.")
 
     def strategy_versions(self) -> list[dict]:
         with self._connect() as conn:
@@ -1402,6 +1454,7 @@ class InvestmentLedger:
         ):
             raise ValueError("Invalid Kraken equity checkpoint.")
         flows = []
+        events = []
         seen = set()
         for entry in entries:
             ledger_id = str(entry.get("id") or "")
@@ -1415,14 +1468,18 @@ class InvestmentLedger:
             ):
                 raise ValueError("Kraken ledger identity or timestamp is inconsistent.")
             seen.add(ledger_id)
+            if event_type not in {"deposit", "withdrawal", "trade"}:
+                raise ValueError("Kraken ledger contains an unsupported account flow.")
+            asset = str(entry.get("asset") or "").upper()
+            amount = float(entry["amount"])
+            if not asset or not isfinite(amount):
+                raise ValueError("Kraken ledger event is incomplete.")
+            events.append((ledger_id, event_type, asset, occurred_at_ms, amount))
             if event_type == "trade":
                 continue
-            if event_type not in {"deposit", "withdrawal"}:
-                raise ValueError("Kraken ledger contains an unsupported account flow.")
-            if str(entry.get("asset") or "").upper() not in {"USD", "ZUSD"}:
+            if asset not in {"USD", "ZUSD"}:
                 raise ValueError("Non-USD Kraken cash flow cannot be valued historically.")
-            amount = float(entry["amount"])
-            if not isfinite(amount) or (
+            if (
                 event_type == "deposit" and amount <= 0
             ) or (event_type == "withdrawal" and amount >= 0):
                 raise ValueError("Kraken cash flow amount is inconsistent.")
@@ -1451,6 +1508,37 @@ class InvestmentLedger:
             }
             if not previously_seen.issubset(seen):
                 raise ValueError("Kraken ledger window omitted a recorded cash flow.")
+            previously_seen_events = {
+                row["ledger_id"] for row in conn.execute(
+                    """
+                    SELECT ledger_id FROM live_ledger_events
+                    WHERE occurred_at_ms BETWEEN ? AND ?
+                    """,
+                    (coverage_start_ms, observed_at_ms),
+                ).fetchall()
+            }
+            if not previously_seen_events.issubset(seen):
+                raise ValueError("Kraken ledger window omitted a recorded account event.")
+            for ledger_id, event_type, asset, occurred_at_ms, amount in events:
+                previous = conn.execute(
+                    "SELECT * FROM live_ledger_events WHERE ledger_id = ?",
+                    (ledger_id,),
+                ).fetchone()
+                if previous is not None:
+                    if (
+                        previous["event_type"], previous["asset"],
+                        previous["occurred_at_ms"], previous["amount"],
+                    ) != (event_type, asset, occurred_at_ms, amount):
+                        raise ValueError("Kraken ledger event changed after recording.")
+                    continue
+                conn.execute(
+                    """
+                    INSERT INTO live_ledger_events (
+                        ledger_id, event_type, asset, occurred_at_ms, amount
+                    ) VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (ledger_id, event_type, asset, occurred_at_ms, amount),
+                )
             for ledger_id, event_type, occurred_at_ms, amount in flows:
                 previous = conn.execute(
                     "SELECT * FROM live_external_flows WHERE ledger_id = ?",
@@ -1527,6 +1615,10 @@ class InvestmentLedger:
         report = {
             "coverage_complete": False,
             "risk_authoritative": False,
+            "authority_blockers": [
+                "Kraken balance and ledger reads are not atomic.",
+                "Sampled checkpoints cannot bound intrahour drawdown.",
+            ],
             "reasons": [],
             "sampled_daily_loss_percent": None,
             "sampled_drawdown_percent": None,
@@ -2016,6 +2108,17 @@ class InvestmentLedger:
                     event_type TEXT NOT NULL,
                     occurred_at_ms INTEGER NOT NULL,
                     amount_usd REAL NOT NULL
+                )
+                """
+            )
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS live_ledger_events (
+                    ledger_id TEXT PRIMARY KEY,
+                    event_type TEXT NOT NULL,
+                    asset TEXT NOT NULL,
+                    occurred_at_ms INTEGER NOT NULL,
+                    amount REAL NOT NULL
                 )
                 """
             )

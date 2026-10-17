@@ -280,8 +280,14 @@ function renderExecutionSafety(safety, readiness, telemetry, riskDecisions, equi
     ? `${latestRisk.symbol} ${latestRisk.side.toUpperCase()} | ${latestRisk.allowed ? "Allowed" : "Blocked"} | Requested ${money(latestRisk.requested_notional)} | ${latestRisk.reasons.length ? latestRisk.reasons.join(" ") : "All recorded risk limits passed."}`
     : "No live risk decision recorded.";
   const adjustedChange = equityHistory.cash_flow_adjusted_change_usd;
+  const observedChange = adjustedChange == null
+    ? "Change unavailable" : `Observed cash-flow-adjusted change ${money(adjustedChange)}`;
+  const sampledRisk = equityWindow.coverage_complete
+    ? `Sampled 24h loss ${equityWindow.sampled_daily_loss_percent.toFixed(2)}%, drawdown ${equityWindow.sampled_drawdown_percent.toFixed(2)}%`
+    : (equityWindow.reasons || []).join(" ");
+  const authorityBlockers = (equityWindow.authority_blockers || ["Live risk is not authoritative."]).join(" ");
   document.getElementById("live-equity-history-detail").textContent = equityHistory.check_count
-    ? `${equityHistory.check_count} Kraken equity check(s) | Latest ${money(equityHistory.latest_equity_usd)} | ${adjustedChange == null ? "Change unavailable" : `Observed cash-flow-adjusted change ${money(adjustedChange)}`} | ${equityWindow.coverage_complete ? `Sampled 24h loss ${equityWindow.sampled_daily_loss_percent.toFixed(2)}%, drawdown ${equityWindow.sampled_drawdown_percent.toFixed(2)}%` : (equityWindow.reasons || []).join(" ")} | Live risk locked`
+    ? `${equityHistory.check_count} Kraken equity check(s) | Latest ${money(equityHistory.latest_equity_usd)} | ${observedChange} | ${sampledRisk} | ${authorityBlockers} Live risk locked`
     : "No Kraken equity checks recorded.";
   document.getElementById("automation-status").textContent = safety.mode === "shadow"
     ? "Shadow mode"
