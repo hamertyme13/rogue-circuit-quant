@@ -1,4 +1,5 @@
 from copy import deepcopy
+import sqlite3
 
 import pytest
 
@@ -13,6 +14,41 @@ def test_strategy_identity_changes_with_parameters_or_model_version():
     revised = strategy_identity("Momentum", "momentum-v2", {"fast_ema": 10, "slow_ema": 30})
     assert first["version_hash"] == reordered["version_hash"]
     assert len({first["version_hash"], changed["version_hash"], revised["version_hash"]}) == 3
+
+
+def test_versioned_paper_trades_are_attributed_without_reusing_legacy_rows(tmp_path):
+    path = tmp_path / "ledger.sqlite3"
+    with sqlite3.connect(path) as conn:
+        conn.execute("""
+            CREATE TABLE trades (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, symbol TEXT NOT NULL,
+                side TEXT NOT NULL, quantity REAL NOT NULL, price REAL NOT NULL,
+                fee REAL NOT NULL, pnl REAL NOT NULL, source TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            )
+        """)
+        conn.execute("""
+            INSERT INTO trades (symbol, side, quantity, price, fee, pnl, source, created_at)
+            VALUES ('BTC/USD', 'SELL', 1, 110, 0, 10, 'Momentum', '2026-01-01')
+        """)
+    ledger = InvestmentLedger(path)
+    first = strategy_identity("Momentum", "momentum-v1", {"fast_ema": 10})
+    second = strategy_identity("Momentum", "momentum-v1", {"fast_ema": 11})
+    ledger.register_strategy_version(first)
+    ledger.register_strategy_version(second)
+    with pytest.raises(ValueError, match="not registered"):
+        ledger.record_trade("BTC/USD", "SELL", 1, 110, source="Momentum",
+                            mode="paper", strategy_version_hash="unknown")
+    ledger.record_trade("BTC/USD", "SELL", 1, 110, pnl=5, source="Momentum",
+                        mode="paper", strategy_version_hash=first["version_hash"])
+    ledger.record_trade("BTC/USD", "SELL", 1, 90, pnl=-2, source="Momentum",
+                        mode="paper", strategy_version_hash=second["version_hash"])
+    versions = {row["version_hash"]: row for row in InvestmentLedger(path).strategy_versions()}
+    assert versions[first["version_hash"]]["closed_paper_trades"] == 1
+    assert versions[first["version_hash"]]["paper_realized_pnl"] == 5
+    assert versions[second["version_hash"]]["closed_paper_trades"] == 1
+    assert versions[second["version_hash"]]["paper_realized_pnl"] == -2
+    assert sum(row["strategy_version_hash"] is None for row in ledger.trades()) == 1
 
 
 def test_strategy_registry_is_immutable_and_does_not_auto_promote(tmp_path):

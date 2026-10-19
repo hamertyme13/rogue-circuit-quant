@@ -93,6 +93,7 @@ function render(state) {
     ["quantity", number],
     ["price", money],
     ["pnl", money],
+    ["strategy_version_hash", (value) => value ? value.slice(0, 12) : "Unversioned"],
   ]);
   renderRows("decisions-table", state.decisions, [
     ["symbol"],
@@ -115,6 +116,8 @@ function render(state) {
     ["model_version"],
     ["version_hash", (value) => value.slice(0, 12)],
     ["stage"],
+    ["closed_paper_trades"],
+    ["paper_realized_pnl", money],
     ["resolved_shadow_samples"],
     ["created_at", shortDate],
   ]);

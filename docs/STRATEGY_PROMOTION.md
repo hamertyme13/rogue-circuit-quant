@@ -13,6 +13,15 @@ The command center shows registered versions, stage, and attributed resolved
 Shadow sample count. Paper performance, Shadow results, and live positions
 remain separate.
 
+New browser paper positions carry the strategy version that opened them. The
+version survives paper-runtime restart and remains attached when the position
+closes, even if the current optimizer later selects different parameters.
+Closed paper trade rows and per-version realized PnL are shown in Trading
+Records. Older unversioned rows stay unassigned; manual rows never count as
+versioned paper evidence. These figures are evidence only: they do not account
+for every open-position mark-to-market move or qualify a version for Paper
+promotion.
+
 Stage changes are append-only. Explicit Research-to-Backtested review requires
 structured backtest provenance and metrics. Backtested-to-Out-of-Sample review
 requires at least three distinct stored walk-forward reports for one market:

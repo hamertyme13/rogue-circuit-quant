@@ -31,3 +31,5 @@ class Trade:
     order_status: str = ""
 
     status: str = "OPEN"
+
+    strategy_version_hash: str | None = None

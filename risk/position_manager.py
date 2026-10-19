@@ -14,6 +14,7 @@ class PositionManager:
         order_id="",
         order_status="",
         fill_price=None,
+        strategy_version_hash=None,
     ):
 
         entry_price = float(fill_price or signal.price)
@@ -27,6 +28,7 @@ class PositionManager:
             entry_notional=entry_price * quantity,
             order_id=order_id,
             order_status=order_status,
+            strategy_version_hash=strategy_version_hash,
         )
 
         self.portfolio.open_trade(trade)

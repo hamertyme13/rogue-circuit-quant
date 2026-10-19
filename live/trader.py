@@ -461,10 +461,18 @@ class AutomatedKrakenTrader:
             quantity = allocation.approved_notional / signal.price
 
         if self.mode == PAPER:
+            decision = self.decisions.get(symbol)
+            identity = decision.identity() if isinstance(decision, StrategyDecision) else None
+            version_hash = (
+                identity["version_hash"]
+                if identity is not None and identity["name"] == signal.strategy
+                else None
+            )
             self.positions.open_position(
                 symbol,
                 signal,
                 quantity,
+                strategy_version_hash=version_hash,
             )
             self.console.print(
                 f"{symbol} paper buy quantity={quantity:.8f}"

@@ -416,10 +416,12 @@ intent lock remains unchanged. See `docs/ORDER_RECONCILIATION.md`.
 Versioned Momentum configurations now register at Research, with immutable
 identity and append-only stage history. New Shadow samples carry the version
 hash, and candidate checks do not reuse another configuration's evidence.
-Only reviewed Backtested status or suspension can be recorded; out-of-sample
-and higher promotion gates remain future work. A manual two-fold chronological
-walk-forward diagnostic now records out-of-sample metrics and versioned
-provenance, but cannot promote a version. It uses only a short closed-candle
-window and is not enough evidence for live eligibility. Limited Live remains
-locked.
+Reviewed Backtested and Out-of-Sample stages can be recorded with structured,
+version-matched evidence; Paper and higher promotion gates remain unavailable.
+A manual two-fold chronological walk-forward diagnostic records out-of-sample
+metrics, but one short closed-candle window cannot promote a version. New
+browser paper positions now retain their entry version through restart and
+close, and only exactly attributed closed trades appear in per-version paper
+counts and realized PnL. Older paper rows are not retroactively attributed.
+Limited Live remains locked.
 See `docs/STRATEGY_PROMOTION.md`.

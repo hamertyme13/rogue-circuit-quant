@@ -90,9 +90,23 @@ class InvestmentLedger:
         fee: float = 0.0,
         pnl: float = 0.0,
         source: str = "manual",
+        mode: str = "manual",
+        strategy_version_hash: str | None = None,
     ):
 
+        if mode not in {"manual", "paper"}:
+            raise ValueError("Trade mode is invalid.")
+        if strategy_version_hash is not None and mode != "paper":
+            raise ValueError("Only paper trades can carry strategy version evidence.")
+
         with self._connect() as conn:
+            if strategy_version_hash is not None:
+                version = conn.execute(
+                    "SELECT name FROM strategy_versions WHERE version_hash = ?",
+                    (strategy_version_hash,),
+                ).fetchone()
+                if version is None or version["name"] != source:
+                    raise ValueError("Paper trade strategy version is not registered or mismatched.")
             cursor = conn.execute(
                 """
                 INSERT INTO trades (
@@ -103,9 +117,11 @@ class InvestmentLedger:
                     fee,
                     pnl,
                     source,
+                    mode,
+                    strategy_version_hash,
                     created_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     symbol,
@@ -115,6 +131,8 @@ class InvestmentLedger:
                     float(fee),
                     float(pnl),
                     source,
+                    mode,
+                    strategy_version_hash,
                     self._now(),
                 ),
             )
@@ -397,7 +415,13 @@ class InvestmentLedger:
                 SELECT v.*, e.stage, e.reason AS stage_reason, e.created_at AS stage_at,
                     (SELECT COUNT(*) FROM shadow_observations s
                      WHERE s.strategy_version_hash = v.version_hash
-                       AND s.resolved_at IS NOT NULL) AS resolved_shadow_samples
+                       AND s.resolved_at IS NOT NULL) AS resolved_shadow_samples,
+                    (SELECT COUNT(*) FROM trades t
+                     WHERE t.strategy_version_hash = v.version_hash
+                       AND t.mode = 'paper' AND t.side = 'SELL') AS closed_paper_trades,
+                    (SELECT COALESCE(SUM(t.pnl), 0) FROM trades t
+                     WHERE t.strategy_version_hash = v.version_hash
+                       AND t.mode = 'paper' AND t.side = 'SELL') AS paper_realized_pnl
                 FROM strategy_versions v
                 JOIN strategy_promotion_events e ON e.id = (
                     SELECT id FROM strategy_promotion_events
@@ -920,6 +944,8 @@ class InvestmentLedger:
                     fee,
                     pnl,
                     source,
+                    mode,
+                    strategy_version_hash,
                     created_at
                 FROM trades
                 ORDER BY created_at DESC, id DESC
@@ -1810,10 +1836,19 @@ class InvestmentLedger:
                     fee REAL NOT NULL,
                     pnl REAL NOT NULL,
                     source TEXT NOT NULL,
+                    mode TEXT NOT NULL DEFAULT 'manual',
+                    strategy_version_hash TEXT,
                     created_at TEXT NOT NULL
                 )
                 """
             )
+            trade_columns = {
+                row["name"] for row in conn.execute("PRAGMA table_info(trades)")
+            }
+            if "mode" not in trade_columns:
+                conn.execute("ALTER TABLE trades ADD COLUMN mode TEXT NOT NULL DEFAULT 'manual'")
+            if "strategy_version_hash" not in trade_columns:
+                conn.execute("ALTER TABLE trades ADD COLUMN strategy_version_hash TEXT")
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS decisions (

@@ -1369,6 +1369,8 @@ class WebCommandCenter:
                     price=trade.exit_price,
                     pnl=trade.pnl,
                     source=trade.strategy,
+                    mode=PAPER,
+                    strategy_version_hash=trade.strategy_version_hash,
                 )
                 trade._web_ledger_recorded = True
 
