@@ -34,12 +34,20 @@ class MarketHealthEngine:
         self.min_win_rate = float(min_win_rate)
         self.healthy_win_rate = float(healthy_win_rate)
 
-    def evaluate(self, shadow_observations, paper_trades):
+    def evaluate(self, shadow_observations, paper_trades, strategy_versions=None):
         evidence = {}
+
+        def matches_current(item):
+            if strategy_versions is None:
+                return True
+            expected = strategy_versions.get(item.get("symbol"))
+            return bool(expected) and item.get("strategy_version_hash") == expected
 
         for row in shadow_observations:
             item = dict(row)
-            if not item.get("resolved_at") or item.get("preview_version") != SHADOW_EXCHANGE_PREVIEW_VERSION:
+            if (not item.get("resolved_at")
+                    or item.get("preview_version") != SHADOW_EXCHANGE_PREVIEW_VERSION
+                    or not matches_current(item)):
                 continue
             symbol = str(item["symbol"])
             bucket = evidence.setdefault(symbol, self._bucket())
@@ -49,6 +57,8 @@ class MarketHealthEngine:
 
         for row in paper_trades:
             item = dict(row)
+            if not matches_current(item):
+                continue
             symbol = str(item["symbol"])
             bucket = evidence.setdefault(symbol, self._bucket())
             pnl = float(item.get("pnl") or 0.0)

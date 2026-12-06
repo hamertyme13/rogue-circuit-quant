@@ -9,16 +9,45 @@ const percent = new Intl.NumberFormat("en-US", {
 });
 
 const metricLabels = [
-  ["Total Deposited", "deposits", "money"],
-  ["Total Withdrawn", "withdrawals", "money"],
-  ["Capital at Work", "net_deposits", "money"],
-  ["Portfolio Value", "current_value", "money"],
-  ["Profit / Loss", "net_growth", "money"],
-  ["Return", "growth_percent", "percent"],
+  ["Tracked deposits", "deposits", "money"],
+  ["Tracked withdrawals", "withdrawals", "money"],
+  ["Tracked capital", "net_deposits", "money"],
 ];
 
 let currentState = null;
 let toastTimer = null;
+const workspaceViews = ["portfolio", "markets", "paper", "readiness", "diagnostics"];
+
+function activateWorkspace(view, focus = false) {
+  if (!workspaceViews.includes(view)) return;
+  document.body.dataset.activeView = view;
+  document.querySelectorAll(".workspace-tab").forEach((tab) => {
+    const active = tab.dataset.tab === view;
+    tab.setAttribute("aria-selected", String(active));
+    tab.tabIndex = active ? 0 : -1;
+    if (active && focus) tab.focus();
+  });
+  sessionStorage.setItem("circuit_alpha_workspace", view);
+}
+
+function bindWorkspaceTabs() {
+  document.querySelectorAll("[data-view]").forEach((node) => {
+    if (node.classList.contains("workspace-view")) return;
+    document.getElementById(`view-${node.dataset.view}`).appendChild(node);
+  });
+  document.querySelectorAll(".workspace-tab").forEach((tab) => {
+    tab.addEventListener("click", () => activateWorkspace(tab.dataset.tab));
+    tab.addEventListener("keydown", (event) => {
+      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+      event.preventDefault();
+      const current = workspaceViews.indexOf(tab.dataset.tab);
+      const next = event.key === "Home" ? 0 : event.key === "End" ? workspaceViews.length - 1
+        : (current + (event.key === "ArrowRight" ? 1 : -1) + workspaceViews.length) % workspaceViews.length;
+      activateWorkspace(workspaceViews[next], true);
+    });
+  });
+  activateWorkspace(sessionStorage.getItem("circuit_alpha_workspace") || "portfolio");
+}
 
 async function request(path, options = {}) {
   const token = localStorage.getItem("circuit_alpha_token") || "";
@@ -69,6 +98,8 @@ async function post(path, payload = {}) {
 function render(state) {
   currentState = state;
   renderMetrics(state.summary);
+  renderAccountValues(state);
+  renderPortfolioAttention(state);
   renderService(state);
   renderSystem(state);
   renderExecutionSafety(state.execution_safety, state.live_readiness, state.live_execution_telemetry || [], state.live_risk_decisions || [], state.live_equity_history || {}, state.live_equity_window || {});
@@ -80,7 +111,8 @@ function render(state) {
   renderServiceHealth(state.service);
   renderControls(state.controls);
   renderAllocation(state.allocation || {});
-  renderChart(state.chart_data?.equity_curve || state.snapshots);
+  renderChart("value-chart", state.chart_data?.equity_curve || state.snapshots);
+  renderChart("paper-value-chart", [...(state.paper_snapshots || [])].reverse(), "#20cce5");
   renderRows("transactions-table", state.transactions, [
     ["type"],
     ["amount", money],
@@ -221,6 +253,50 @@ function renderMetrics(summary) {
     .join("");
 }
 
+function renderAccountValues(state) {
+  const latestKraken = state.snapshots?.[0];
+  document.getElementById("kraken-account-value").textContent = latestKraken
+    ? money(latestKraken.total_value) : "Unavailable";
+  document.getElementById("kraken-account-updated").textContent = latestKraken
+    ? `Last synced ${shortDate(latestKraken.timestamp)}` : "No Kraken snapshot recorded";
+  const paper = state.allocation || {};
+  document.getElementById("paper-account-value").textContent = Number.isFinite(paper.equity)
+    ? money(paper.equity) : "Unavailable";
+  document.getElementById("paper-account-updated").textContent = state.paper_runtime?.updated_at
+    ? `Saved ${shortDate(state.paper_runtime.updated_at)}` : "Current simulation; no saved session yet";
+}
+
+function renderPortfolioAttention(state) {
+  const line = document.getElementById("portfolio-attention");
+  const text = document.getElementById("portfolio-attention-text");
+  const action = document.getElementById("portfolio-attention-action");
+  if (state.service.emergency_stop) {
+    text.textContent = "Emergency stop is active.";
+    line.dataset.tone = "error";
+    action.dataset.target = "readiness";
+  } else if (state.service.consecutive_errors) {
+    text.textContent = "The paper bot has recent errors.";
+    line.dataset.tone = "error";
+    action.dataset.target = "paper";
+  } else if (!state.credential_status.kraken_configured) {
+    text.textContent = "Kraken is not connected.";
+    line.dataset.tone = "warning";
+    action.dataset.target = "readiness";
+  } else if (!state.snapshots?.length) {
+    text.textContent = "Kraken account value has not been synced.";
+    line.dataset.tone = "warning";
+    action.dataset.target = "sync";
+  } else {
+    text.textContent = state.service.running
+      ? "Paper bot running. Kraken and paper values remain separate."
+      : "Paper bot stopped. Kraken and paper values remain separate.";
+    line.dataset.tone = "neutral";
+    action.dataset.target = "";
+  }
+  action.hidden = !action.dataset.target;
+  action.textContent = action.dataset.target === "sync" ? "Sync balance" : "Review";
+}
+
 function renderService(state) {
   const status = state.service.emergency_stop
     ? "Emergency stop active"
@@ -228,6 +304,8 @@ function renderService(state) {
       ? "Bot running"
       : "Bot stopped";
   document.getElementById("service-status").textContent = status;
+  document.getElementById("service-status").dataset.tone = state.service.emergency_stop
+    ? "error" : state.service.running ? "success" : "neutral";
   document.getElementById("automation-status").textContent = status;
 }
 
@@ -268,6 +346,7 @@ function renderExecutionSafety(safety, readiness, telemetry, riskDecisions, equi
   if (reviewable.some((order) => order.client_order_id === selectedOrder)) {
     reviewSelect.value = selectedOrder;
   }
+  reviewSelect.disabled = !reviewable.length;
   document.getElementById("resolve-canceled-order-button").disabled = !reviewable.length;
   const checks = journal.latest_checks || [];
   document.getElementById("live-order-check-detail").textContent = checks.length
@@ -286,7 +365,7 @@ function renderExecutionSafety(safety, readiness, telemetry, riskDecisions, equi
   const observedChange = adjustedChange == null
     ? "Change unavailable" : `Observed cash-flow-adjusted change ${money(adjustedChange)}`;
   const sampledRisk = equityWindow.coverage_complete
-    ? `Sampled 24h loss ${equityWindow.sampled_daily_loss_percent.toFixed(2)}%, drawdown ${equityWindow.sampled_drawdown_percent.toFixed(2)}%`
+    ? `Observed baseline ${money(equityWindow.daily_loss_baseline_usd)}, peak ${money(equityWindow.drawdown_peak_baseline_usd)} | Sampled 24h loss ${equityWindow.sampled_daily_loss_percent.toFixed(2)}%, drawdown ${equityWindow.sampled_drawdown_percent.toFixed(2)}%`
     : (equityWindow.reasons || []).join(" ");
   const authorityBlockers = (equityWindow.authority_blockers || ["Live risk is not authoritative."]).join(" ");
   document.getElementById("live-equity-history-detail").textContent = equityHistory.check_count
@@ -363,9 +442,9 @@ function renderLiveReadiness(readiness) {
   const buys = readiness.paper_signal_diagnostics || {};
   const shadow = readiness.shadow_validation || {};
   const label = readiness.ready ? "Ready" : "Locked";
-  const reason = readiness.reasons?.[0] || readiness.message;
 
   document.getElementById("live-gate-mode").textContent = label;
+  document.getElementById("live-gate-mode").dataset.tone = readiness.ready ? "success" : "warning";
   document.getElementById("paper-cycles").textContent = validation.cycles || 0;
   document.getElementById("paper-closed-trades").textContent = validation.closed_trades || 0;
   document.getElementById("paper-growth").textContent = ratio(validation.growth_percent || 0);
@@ -375,11 +454,57 @@ function renderLiveReadiness(readiness) {
   document.getElementById("shadow-profit-rate").textContent = ratio(shadow.profitable_rate || 0);
   document.getElementById("shadow-net-return").textContent = ratio(shadow.average_net_return || 0);
   document.getElementById("shadow-evidence-detail").textContent =
-    `${shadow.resolved_samples || 0} current preview outcomes; ${shadow.legacy_samples || 0} older observations retained but excluded from live readiness.`;
-  document.getElementById("live-gate-message").textContent = reason;
+    `${shadow.resolved_samples || 0} current-strategy outcomes; ${shadow.legacy_samples || 0} older or other-version outcomes excluded from live readiness.`;
+  document.getElementById("live-gate-message").textContent = readiness.ready
+    ? "Live readiness criteria passed; final order checks still apply."
+    : `Live trading locked · ${readiness.reasons?.length || 0} requirements outstanding.`;
   document.getElementById("live-gate-message").dataset.ready = readiness.ready ? "true" : "false";
+  renderReadinessChecklist(readiness.check_groups || {});
   document.getElementById("paper-buy-gate-detail").textContent =
     `Buy gate (new qualified runs): ${buys.buy_signals || 0} BUY, ${buys.confident_buy_signals || 0} confident, ${buys.backtest_profit_gate_buys || 0} meet profit threshold, ${buys.qualified_win_rate_buys || 0} meet win-rate threshold, ${buys.opportunity_events || 0} opportunities total.`;
+}
+
+function renderReadinessChecklist(groups) {
+  const list = document.getElementById("readiness-checklist");
+  const expanded = new Set(
+    [...list.querySelectorAll(".readiness-group details[open]")]
+      .map((detail) => detail.closest(".readiness-group").dataset.group)
+  );
+  list.replaceChildren();
+  const ordered = ["Account", "Strategy", "Risk history", "Deployment"];
+  const next = ordered.flatMap((name) => groups[name] || [])[0];
+  document.getElementById("readiness-next-step").textContent = next
+    ? `Next review: ${next}` : "No listed blockers; review the account check before any live action.";
+  ordered.forEach((name) => {
+    const reasons = groups[name] || [];
+    const section = document.createElement("section");
+    section.className = "readiness-group";
+    section.dataset.group = name;
+    section.dataset.status = reasons.length ? "blocked" : "clear";
+    const header = document.createElement("div");
+    header.className = "readiness-group-header";
+    const title = document.createElement("strong");
+    title.textContent = name;
+    const count = document.createElement("span");
+    count.textContent = reasons.length ? `${reasons.length} blocker(s)` : "No listed blockers";
+    header.append(title, count);
+    section.appendChild(header);
+    if (reasons.length) {
+      const detail = document.createElement("details");
+      detail.open = expanded.has(name);
+      const summary = document.createElement("summary");
+      summary.textContent = "View requirements";
+      const items = document.createElement("ul");
+      reasons.forEach((reason) => {
+        const item = document.createElement("li");
+        item.textContent = reason;
+        items.appendChild(item);
+      });
+      detail.append(summary, items);
+      section.appendChild(detail);
+    }
+    list.appendChild(section);
+  });
 }
 
 function renderControls(controls) {
@@ -419,8 +544,8 @@ function renderPaperRuntime(runtime) {
     : "Paper history will be saved after the next completed paper cycle.";
 }
 
-function renderChart(snapshots) {
-  const canvas = document.getElementById("value-chart");
+function renderChart(canvasId, snapshots, strokeColor = "#39ff88") {
+  const canvas = document.getElementById(canvasId);
   const ctx = canvas.getContext("2d");
   const width = canvas.width;
   const height = canvas.height;
@@ -449,7 +574,7 @@ function renderChart(snapshots) {
     ctx.fillStyle = "#94a3b8";
     ctx.font = "16px Arial";
     ctx.textAlign = "center";
-    ctx.fillText("Record a portfolio snapshot to start the chart.", width / 2, height / 2);
+    ctx.fillText(canvasId === "value-chart" ? "Sync Kraken to start the chart." : "Run a paper session to start the chart.", width / 2, height / 2);
     return;
   }
 
@@ -472,7 +597,7 @@ function renderChart(snapshots) {
   ctx.lineTo(points.at(-1)[0], height - padding);
   ctx.lineTo(points[0][0], height - padding);
   ctx.closePath();
-  ctx.fillStyle = "rgba(124, 60, 255, 0.18)";
+  ctx.fillStyle = canvasId === "value-chart" ? "rgba(57, 255, 136, 0.12)" : "rgba(32, 204, 229, 0.12)";
   ctx.fill();
 
   ctx.beginPath();
@@ -480,7 +605,7 @@ function renderChart(snapshots) {
     if (index === 0) ctx.moveTo(x, y);
     else ctx.lineTo(x, y);
   });
-  ctx.strokeStyle = "#39ff88";
+  ctx.strokeStyle = strokeColor;
   ctx.lineWidth = 3;
   ctx.stroke();
 
@@ -622,23 +747,36 @@ async function runAction(button, busyLabel, task) {
   if (button.disabled) return;
 
   const originalLabel = button.dataset.label || button.textContent;
+  const result = actionResultFor(button);
   button.dataset.label = originalLabel;
   button.disabled = true;
   button.textContent = busyLabel;
   button.classList.add("is-loading");
   button.classList.remove("is-success", "is-error");
   button.setAttribute("aria-busy", "true");
+  if (result) {
+    result.textContent = `${busyLabel}...`;
+    result.dataset.tone = "info";
+  }
 
   try {
     const data = await task();
     button.classList.remove("is-loading");
     button.classList.add("is-success");
     showToast(data?.message || "Action completed.", "success");
+    if (result) {
+      result.textContent = `${originalLabel}: ${data?.message || "Completed."}`;
+      result.dataset.tone = "success";
+    }
   } catch (error) {
     button.classList.remove("is-loading");
     button.classList.add("is-error");
     setStatus(error.message, "error");
     showToast(error.message, "error");
+    if (result) {
+      result.textContent = `${originalLabel}: ${error.message}`;
+      result.dataset.tone = "error";
+    }
   } finally {
     button.removeAttribute("aria-busy");
     window.setTimeout(() => {
@@ -650,6 +788,28 @@ async function runAction(button, busyLabel, task) {
       button.classList.remove("is-success", "is-error");
     }, 1400);
   }
+}
+
+function actionResultFor(button) {
+  if (["refresh-button", "check-live-account-button", "check-live-equity-button", "check-live-orders-button"].includes(button.id)) return null;
+  const known = {
+    "kraken-snapshot-button": "kraken-snapshot-result",
+    "scan-markets-button": "scan-markets-result",
+  };
+  if (known[button.id]) return document.getElementById(known[button.id]);
+  const parent = button.closest(".button-row") || button;
+  let result = [...parent.parentElement.children].find(
+    (node) => node.classList.contains("action-result") && node.dataset.actionFor === button.id,
+  );
+  if (!result) {
+    result = document.createElement("p");
+    result.className = "action-result";
+    result.dataset.actionFor = button.id;
+    result.setAttribute("role", "status");
+    result.setAttribute("aria-live", "polite");
+    parent.insertAdjacentElement("afterend", result);
+  }
+  return result;
 }
 
 function bindAction(id, busyLabel, task) {
@@ -683,6 +843,11 @@ function ensureToast() {
 
 function bindActions() {
   bindPressFeedback();
+  document.getElementById("portfolio-attention-action").addEventListener("click", (event) => {
+    const target = event.currentTarget.dataset.target;
+    if (target === "sync") document.getElementById("kraken-snapshot-button").click();
+    else activateWorkspace(target, true);
+  });
   bindAction("refresh-button", "Refreshing", loadState);
   bindAction("deposit-button", "Adding", () => post("/api/deposits", amountPayload("ledger-amount", "ledger-note")));
   bindAction("withdraw-button", "Withdrawing", () => post("/api/withdrawals", amountPayload("ledger-amount", "ledger-note")));
@@ -697,33 +862,70 @@ function bindActions() {
   bindAction("save-credentials-button", "Encrypting", saveCredentials);
   bindAction("check-kraken-button", "Checking", () => post("/api/kraken/check"));
   bindAction("check-live-account-button", "Checking", async () => {
-    const { account_check: check } = await request("/api/kraken/check-live-account", {
-      method: "POST", body: "{}",
-    });
-    const detail = [
-      `Permissions: ${check.permissions_checked ? (check.permissions_safe ? "verified" : "unsafe") : "unavailable"}`,
-      `Account: ${check.account_stable ? "stable read" : "unverified"}`,
-      check.account_stable ? `Equity ${money(check.equity_usd)}, free USD ${money(check.free_cash_usd)}` : null,
-      ...check.reasons,
-      check.message,
-    ].filter(Boolean).join(" | ");
-    document.getElementById("live-account-check-detail").textContent = detail;
-    setStatus("Read-only check complete; live trading remains locked", "success");
+    const detailNode = document.getElementById("live-account-check-detail");
+    detailNode.textContent = "Checking Kraken account and live-trading requirements...";
+    detailNode.dataset.tone = "info";
+    try {
+      const { account_check: check } = await request("/api/kraken/check-live-account", {
+        method: "POST", body: "{}",
+      });
+      detailNode.textContent = [
+        `Permissions ${check.permissions_checked ? (check.permissions_safe ? "verified" : "unsafe") : "unverified"}`,
+        `Account ${check.account_stable ? "verified" : "unverified"}`,
+        check.account_stable ? `Equity ${money(check.equity_usd)}; free USD ${money(check.free_cash_usd)}` : null,
+        `${check.reasons.length} live-trading blocker(s)`,
+      ].filter(Boolean).join(" | ");
+      detailNode.dataset.tone = check.account_stable ? "success" : "error";
+      renderReadinessChecklist(check.check_groups || {});
+      setStatus("Read-only account check complete; live trading remains locked", "info");
+      return { message: "Read-only account check complete; no order submitted." };
+    } catch (error) {
+      detailNode.textContent = error.message;
+      detailNode.dataset.tone = "error";
+      throw error;
+    }
   });
   bindAction("check-live-orders-button", "Checking", async () => {
-    const result = await request("/api/kraken/reconcile-orders", { method: "POST", body: "{}" });
-    document.getElementById("live-order-check-detail").textContent = result.orders.length
-      ? result.orders.map((order) => `${order.symbol} ${order.side}: ${order.exchange_status || "unknown"}, filled ${order.filled ?? "unknown"}, fills ${order.fills_verified ? "matched" : "unverified"}, balance ${order.base_balance ?? "unavailable"}, movement ${order.balance_delta ?? "no baseline"} (${order.movement_consistent ? "consistent" : "unconfirmed"}); ${order.reason}`).join(" | ")
-      : "No live order attempts to check.";
-    setStatus(result.message, "success");
+    const detail = document.getElementById("live-order-check-detail");
+    detail.textContent = "Checking Kraken orders...";
+    try {
+      const result = await request("/api/kraken/reconcile-orders", { method: "POST", body: "{}" });
+      detail.textContent = result.orders.length
+        ? result.orders.map((order) => `${order.symbol} ${order.side}: ${order.exchange_status || "unknown"}, filled ${order.filled ?? "unknown"}, fills ${order.fills_verified ? "matched" : "unverified"}, balance ${order.base_balance ?? "unavailable"}, movement ${order.balance_delta ?? "no baseline"} (${order.movement_consistent ? "consistent" : "unconfirmed"}); ${order.reason}`).join(" | ")
+        : "No live order attempts to check.";
+      detail.dataset.tone = "success";
+      setStatus(result.message, "success");
+      return result;
+    } catch (error) {
+      detail.textContent = error.message;
+      detail.dataset.tone = "error";
+      throw error;
+    }
   });
-  bindAction("check-live-equity-button", "Checking", () => post("/api/kraken/check-equity-history"));
+  bindAction("check-live-equity-button", "Checking", async () => {
+    const result = document.getElementById("live-equity-check-result");
+    result.textContent = "Reading Kraken balances and ledger history...";
+    result.dataset.tone = "info";
+    try {
+      const data = await post("/api/kraken/check-equity-history");
+      result.textContent = `Equity check recorded. ${data.live_equity_history.check_count} checkpoint(s); live risk remains locked.`;
+      result.dataset.tone = "success";
+      return data;
+    } catch (error) {
+      result.textContent = error.message;
+      result.dataset.tone = "error";
+      throw error;
+    }
+  });
   document.getElementById("auto-equity-enabled").addEventListener("change", async (event) => {
     const enabled = event.target.checked;
+    const detail = document.getElementById("auto-equity-detail");
     try {
       await post("/api/kraken/auto-equity", { enabled });
     } catch (error) {
       event.target.checked = !enabled;
+      detail.textContent = error.message;
+      detail.dataset.tone = "error";
       setStatus(error.message, "error");
       showToast(error.message, "error");
     }
@@ -743,6 +945,7 @@ function bindActions() {
 
 window.addEventListener("DOMContentLoaded", () => {
   ensureToast();
+  bindWorkspaceTabs();
   bindActions();
   loadState().catch((error) => {
     setStatus(error.message, "error");

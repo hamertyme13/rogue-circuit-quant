@@ -1,14 +1,25 @@
 from models.trade import Trade
 from risk.fees import FeeModel
+from math import isfinite
 
 fee_model = FeeModel()
 
 
 class Portfolio:
 
-    def __init__(self, starting_balance: float = 10_000):
+    def __init__(
+        self, starting_balance: float = 10_000,
+        taker_fee_rate: float | None = None, slippage_rate: float = 0.0,
+    ):
+
+        if taker_fee_rate is not None and (not isfinite(taker_fee_rate) or not 0 <= taker_fee_rate < 1):
+            raise ValueError("Taker fee rate is invalid.")
+        if not isfinite(slippage_rate) or not 0 <= slippage_rate < 1:
+            raise ValueError("Slippage rate is invalid.")
 
         self.starting_balance = starting_balance
+        self.fee_model = fee_model if taker_fee_rate is None else FeeModel(taker_fee=taker_fee_rate)
+        self.slippage_rate = slippage_rate
 
         self.cash = starting_balance
 
@@ -32,7 +43,7 @@ class Portfolio:
             trade.entry_notional = trade.entry_price * trade.quantity
 
         if trade.entry_fee == 0:
-            trade.entry_fee = fee_model.calculate(trade.entry_notional)
+            trade.entry_fee = self.fee_model.calculate(trade.entry_notional)
 
         self.cash -= trade.entry_notional + trade.entry_fee
         self.open_trades.append(trade)
@@ -60,7 +71,7 @@ class Portfolio:
 
         proceeds = exit_price * trade.quantity
 
-        fees = fee_model.calculate(proceeds)
+        fees = self.fee_model.calculate(proceeds)
 
         trade.exit_fee = fees
 

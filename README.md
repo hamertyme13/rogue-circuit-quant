@@ -91,7 +91,13 @@ python3 scripts/install_macos_launcher.py --target ~/Desktop
 ```
 
 This creates `Circuit Alpha.app` with a custom Rogue Circuit icon. Opening
-the app starts the local browser command center and launches it in your browser.
+the app opens the local browser command center. The launcher checks the
+token-independent `/api/health` endpoint, asks the installed background service
+to start if needed, and exits after opening the browser. The background service
+is the only server owner; a missing service or port collision is logged rather
+than starting a second server. Re-run the installer to update an existing
+Desktop icon after launcher changes. Installation restarts the background
+service, so wait until an active paper session has stopped before doing so.
 
 The browser app uses the same SQLite ledger, Kraken valuation logic, bot
 service, emergency stop, risk controls, and trading journal as the desktop app.
@@ -101,6 +107,7 @@ it easier to connect to the Rogue Circuit website later.
 New browser/API capabilities include:
 
 - optional token auth with `ROGUE_QUANT_AUTH_TOKEN`
+- loopback-only, same-origin JSON commands with a bounded request size
 - encrypted Kraken credential vault storage
 - deployment modes through `ROGUE_QUANT_MODE`
 - strategy performance, decision journal, audit log, and paper/live comparison

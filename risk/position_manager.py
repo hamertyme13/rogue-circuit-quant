@@ -17,7 +17,10 @@ class PositionManager:
         strategy_version_hash=None,
     ):
 
-        entry_price = float(fill_price or signal.price)
+        entry_price = (
+            float(fill_price) if fill_price is not None
+            else float(signal.price) * (1 + self.portfolio.slippage_rate)
+        )
 
         trade = Trade(
             strategy=signal.strategy,
@@ -44,7 +47,7 @@ class PositionManager:
 
         self.portfolio.close_trade(
             trade,
-            signal.price,
+            float(signal.price) * (1 - self.portfolio.slippage_rate),
             signal.timestamp,
         )
 

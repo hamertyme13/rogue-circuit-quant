@@ -14,6 +14,10 @@ from config import (
 
 class StrategyOptimizer:
 
+    def __init__(self, taker_fee_rate: float | None = None, slippage_rate: float = 0.0):
+        self.taker_fee_rate = taker_fee_rate
+        self.slippage_rate = slippage_rate
+
     def search_space(self) -> dict:
         return {
             "fast_emas": list(FAST_EMAS),
@@ -48,7 +52,10 @@ class StrategyOptimizer:
                                 sell_rsi=sell_rsi
                             )
 
-                            portfolio = Portfolio()
+                            portfolio = Portfolio(
+                                taker_fee_rate=self.taker_fee_rate,
+                                slippage_rate=self.slippage_rate,
+                            )
 
                             engine = BacktestEngine(
                                 strategy,

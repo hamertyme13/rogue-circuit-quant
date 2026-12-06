@@ -1,10 +1,26 @@
 from datetime import datetime, timezone
+from time import time_ns
 import pytest
 
 from exchange.client import KrakenClient
 from live.trader import MarketOpportunity
 from models.signal import Signal
 from web_app import WebCommandCenter
+
+
+def test_ticker_records_local_receipt_without_inventing_exchange_timestamp():
+    class Exchange:
+        def fetch_ticker(self, symbol):
+            assert symbol == "QUID/USD"
+            return {"bid": 1.0, "timestamp": None}
+
+    client = KrakenClient()
+    client.exchange = Exchange()
+    before = time_ns() // 1_000_000
+    ticker = client.fetch_ticker("QUID/USD")
+    after = time_ns() // 1_000_000
+    assert ticker["timestamp"] is None
+    assert before <= ticker["fetched_at_ms"] <= after
 
 
 def test_key_info_uses_signed_generic_request_when_ccxt_has_no_helper():
@@ -76,6 +92,25 @@ def test_kraken_ledger_paginates_without_accepting_partial_history():
 
     client.exchange = RepeatingCursor()
     with pytest.raises(RuntimeError, match="pagination is inconsistent"):
+        client.fetch_ledger_entries(99, 102)
+
+
+@pytest.mark.parametrize("response,reason", [
+    ({"result": {"ledger": {}, "cursor": {"next": None}}}, "request failed"),
+    ({"error": [], "result": {"ledger": {}}}, "cursor is invalid"),
+    ({"error": [], "result": {"ledger": {
+        "L-real": {"id": "L-other", "type": "trade", "asset": "ZUSD",
+                   "amount": "-1", "time": 100},
+    }, "cursor": {"next": None}}}, "identity is inconsistent"),
+])
+def test_kraken_ledger_rejects_incomplete_or_conflicting_pages(response, reason):
+    class Exchange:
+        def request(self, path, api, method, params):
+            return response
+
+    client = KrakenClient()
+    client.exchange = Exchange()
+    with pytest.raises(RuntimeError, match=reason):
         client.fetch_ledger_entries(99, 102)
 
 

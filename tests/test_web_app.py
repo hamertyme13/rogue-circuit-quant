@@ -1,4 +1,6 @@
 from web_app import WebCommandCenter
+import web_app
+from io import BytesIO
 import threading
 import math
 import pytest
@@ -6,6 +8,98 @@ import pandas as pd
 from dataclasses import replace
 from time import time_ns
 from types import SimpleNamespace
+from security.auth import TokenAuth
+
+
+def test_health_endpoint_is_independent_of_auth(monkeypatch):
+    monkeypatch.setattr(web_app, "APP_STATE", SimpleNamespace(auth=TokenAuth("secret")))
+    handler = object.__new__(web_app.RogueCircuitRequestHandler)
+    handler.path = "/api/health"
+    handler.headers = {"Host": "127.0.0.1:8765"}
+    handler.server = SimpleNamespace(server_address=("127.0.0.1", 8765))
+    handler.wfile = BytesIO()
+    statuses = []
+    handler.send_response = statuses.append
+    handler.send_header = lambda *args: None
+    handler.end_headers = lambda: None
+    handler.do_GET()
+    assert statuses == [200]
+    assert b'"status": "ok"' in handler.wfile.getvalue()
+    assert b'"app": "circuit-alpha"' in handler.wfile.getvalue()
+
+
+def test_post_rejects_cross_origin_and_non_json(monkeypatch):
+    monkeypatch.setattr(web_app, "APP_STATE", SimpleNamespace(auth=TokenAuth("")))
+
+    def post(headers):
+        handler = object.__new__(web_app.RogueCircuitRequestHandler)
+        handler.path = "/api/bot/start"
+        handler.headers = headers
+        handler.server = SimpleNamespace(server_address=("127.0.0.1", 8765))
+        handler.rfile = BytesIO(b"{}")
+        handler.wfile = BytesIO()
+        statuses = []
+        handler.send_response = statuses.append
+        handler.send_header = lambda *args: None
+        handler.end_headers = lambda: None
+        handler.do_POST()
+        return statuses
+
+    assert post({"Host": "evil.test:8765", "Content-Type": "application/json"}) == [403]
+    assert post({"Host": "127.0.0.1:8765", "Origin": "https://evil.test", "Content-Type": "application/json"}) == [403]
+    assert post({"Host": "127.0.0.1:8765", "Content-Type": "text/plain"}) == [415]
+    assert post({"Host": "127.0.0.1:8765", "Content-Type": "application/json", "Content-Length": "65537"}) == [413]
+
+
+def test_state_api_requires_token_for_get_and_head(monkeypatch):
+    calls = []
+    monkeypatch.setattr(web_app, "APP_STATE", SimpleNamespace(
+        auth=TokenAuth("configured-token"),
+        state=lambda: calls.append("state") or {"ready": True},
+    ))
+
+    def handler(headers):
+        instance = object.__new__(web_app.RogueCircuitRequestHandler)
+        instance.path = "/api/state"
+        instance.headers = {"Host": "127.0.0.1:8765", **headers}
+        instance.server = SimpleNamespace(server_address=("127.0.0.1", 8765))
+        instance.wfile = BytesIO()
+        statuses = []
+        instance.send_response = statuses.append
+        instance.send_header = lambda *args: None
+        instance.end_headers = lambda: None
+        return instance, statuses
+
+    for method in ("do_GET", "do_HEAD"):
+        denied, statuses = handler({})
+        getattr(denied, method)()
+        assert statuses == [401]
+        assert calls == []
+
+        allowed, statuses = handler({"X-Rogue-Token": "configured-token"})
+        getattr(allowed, method)()
+        assert statuses == [200]
+        assert calls == (["state"] if method == "do_GET" else [])
+        calls.clear()
+
+
+def test_local_server_rejects_untrusted_host_on_reads_and_public_bind(monkeypatch):
+    monkeypatch.setattr(web_app, "APP_STATE", SimpleNamespace(auth=TokenAuth("")))
+    for method in ("do_GET", "do_HEAD"):
+        handler = object.__new__(web_app.RogueCircuitRequestHandler)
+        handler.path = "/api/health"
+        handler.headers = {"Host": "attacker.example:8765"}
+        handler.server = SimpleNamespace(server_address=("127.0.0.1", 8765))
+        handler.wfile = BytesIO()
+        statuses = []
+        handler.send_response = statuses.append
+        handler.send_header = lambda *args: None
+        handler.end_headers = lambda: None
+        getattr(handler, method)()
+        assert statuses == [403]
+
+    with pytest.raises(ValueError, match="loopback"):
+        web_app.run(host="0.0.0.0", port=0)
 
 from ai.strategy_analysis import StrategyDecision
 from live.trader import StrategyPerformanceSnapshot, TradeCycleEvent
@@ -22,6 +116,56 @@ def test_limited_live_cycle_rechecks_readiness(tmp_path):
     center.trader.set_execution_mode("limited_live")
     with pytest.raises(RuntimeError, match="Live trading is locked"):
         center.run_one_cycle()
+
+
+def test_live_readiness_surfaces_sampled_equity_breach_without_unlock(tmp_path, monkeypatch):
+    center = WebCommandCenter(
+        tmp_path / "ledger.sqlite3", tmp_path / "vault.json", tmp_path / "vault.key",
+    )
+    monkeypatch.setattr(center.ledger, "live_equity_window", lambda: {
+        "coverage_complete": True,
+        "sampled_daily_loss_percent": 99.0,
+        "sampled_drawdown_percent": 99.0,
+        "authority_blockers": ["Sampled observations are not authoritative."],
+    })
+    readiness = center.live_readiness()
+    assert readiness["ready"] is False
+    assert any("Observed 24-hour equity loss" in reason for reason in readiness["reasons"])
+    assert any("Observed 24-hour equity drawdown" in reason for reason in readiness["reasons"])
+    assert any("baselines are unavailable" in reason for reason in readiness["reasons"])
+
+
+def test_live_readiness_excludes_shadow_evidence_without_current_strategy(tmp_path, monkeypatch):
+    center = WebCommandCenter(
+        tmp_path / "ledger.sqlite3", tmp_path / "vault.json", tmp_path / "vault.key",
+    )
+    monkeypatch.setattr(center.ledger, "shadow_observations", lambda **kwargs: [{
+        "symbol": "BTC/USD", "strategy_version_hash": "retired-version",
+        "valid": 1, "cost_rate": 0.01, "net_return": 0.03,
+        "resolved_at": "2026-01-01T00:00:00+00:00", "preview_version": 2,
+    }])
+    report = center.live_readiness()["shadow_validation"]
+    assert report["resolved_samples"] == 0
+    assert report["legacy_samples"] == 1
+
+
+def test_dashboard_keeps_historical_market_health_out_of_live_candidates(tmp_path, monkeypatch):
+    center = WebCommandCenter(
+        tmp_path / "ledger.sqlite3", tmp_path / "vault.json", tmp_path / "vault.key",
+    )
+    center.trader.symbols = ["BTC/USD"]
+    old_outcomes = [{
+        "symbol": "BTC/USD", "strategy_version_hash": "retired-version",
+        "net_return": 0.02, "resolved_at": "2026-01-01T00:00:00+00:00",
+        "preview_version": 2,
+    } for _ in range(5)]
+    monkeypatch.setattr(center.ledger, "shadow_observations", lambda **kwargs: old_outcomes)
+    monkeypatch.setattr(center.ledger, "trades", lambda **kwargs: [])
+
+    state = center.state()
+    assert state["market_health"][0]["status"] == "healthy"
+    assert state["live_candidates"][0]["health_status"] == "unrated"
+    assert state["live_candidates"][0]["eligible"] is False
 
 
 def test_auto_equity_checks_default_off_and_require_connected_vault(tmp_path):
@@ -67,7 +211,22 @@ def test_read_only_live_account_check_never_submits_order(tmp_path):
     assert result["equity_usd"] == 10
     assert result["ready"] is False
     assert any("baselines" in reason for reason in result["reasons"])
+    assert result["check_groups"]["Risk history"]
+    assert result["check_groups"]["Deployment"]
     assert center.trader.mode == "paper"
+
+
+def test_state_separates_kraken_and_paper_value_sources(tmp_path):
+    center = WebCommandCenter(
+        tmp_path / "ledger.sqlite3", tmp_path / "vault.json", tmp_path / "vault.key",
+    )
+    center.ledger.record_snapshot(25, 5, 20, source="kraken")
+    center.ledger.record_snapshot(10050, 8000, 2050, source="browser_paper_trader")
+    state = center.state()
+    assert state["snapshots"][0]["total_value"] == 25
+    assert state["paper_snapshots"][0]["total_value"] == 10050
+    assert state["allocation"]["equity"] == center.trader.portfolio.account_value()
+    assert state["live_readiness"]["check_groups"]["Strategy"]
 
 
 def test_read_only_live_account_check_rejects_changed_balance(tmp_path):
@@ -95,8 +254,37 @@ def test_read_only_live_account_check_rejects_changed_balance(tmp_path):
     assert result["account_checked"] is True
     assert result["account_stable"] is False
     assert result["equity_usd"] is None
+    assert any("rechecking Kraken balances" in reason for reason in result["reasons"])
     assert result["ready"] is False
     assert center.ledger.live_risk_decisions() == []
+
+
+def test_read_only_live_account_check_reports_no_available_usd(tmp_path):
+    center = WebCommandCenter(
+        tmp_path / "ledger.sqlite3", tmp_path / "vault.json", tmp_path / "vault.key",
+    )
+
+    class NoUsdClient:
+        has_credentials = True
+
+        def fetch_balance(self):
+            return {"total": {"BTC": 0.01}, "free": {"BTC": 0.01}}
+
+        def fetch_open_orders(self):
+            return []
+
+        def fetch_ticker(self, symbol):
+            return {"bid": 100, "fetched_at_ms": time_ns() // 1_000_000}
+
+    center.client = NoUsdClient()
+    center.trader.execution_safety.inspect_permissions = lambda client: SimpleNamespace(
+        checked=True, safe_for_live=True, message="Permissions verified.",
+    )
+    result = center.check_live_account_readiness()["account_check"]
+    assert result["account_stable"] is True
+    assert result["free_cash_usd"] == 0
+    assert "No available Kraken USD for a first live buy." in result["reasons"]
+    assert result["ready"] is False
 
 
 def test_manual_walk_forward_uses_closed_candles_and_never_promotes(tmp_path):
@@ -159,11 +347,15 @@ def test_explicit_kraken_equity_check_records_only_complete_history(tmp_path, mo
     class Client:
         def __init__(self):
             self.fail = True
+            self.ledger_reads = 0
+            self.balance_reads = 0
 
         def fetch_balance(self):
+            self.balance_reads += 1
             return {"total": {"USD": 100}, "free": {"USD": 100}}
 
         def fetch_ledger_entries(self, start, end):
+            self.ledger_reads += 1
             assert start < end
             if self.fail:
                 raise RuntimeError("incomplete ledger page")
@@ -179,13 +371,77 @@ def test_explicit_kraken_equity_check_records_only_complete_history(tmp_path, mo
         },
     )
     monkeypatch.setattr(center, "state", lambda: {"live_equity_history": center.ledger.live_equity_history()})
-    with pytest.raises(RuntimeError, match="history check is unavailable"):
+    with pytest.raises(RuntimeError, match="reading Kraken ledger history.*No checkpoint was recorded"):
         center.check_live_equity_history()
     assert center.ledger.live_equity_history()["check_count"] == 0
 
     client.fail = False
     result = center.check_live_equity_history()
     assert result["live_equity_history"]["check_count"] == 1
+    assert result["live_equity_history"]["risk_authoritative"] is False
+    assert client.ledger_reads == 3
+    assert client.balance_reads == 4
+
+
+def test_equity_check_rejects_net_zero_ledger_change_between_reads(tmp_path, monkeypatch):
+    center = WebCommandCenter(
+        tmp_path / "ledger.sqlite3", tmp_path / "vault.json", tmp_path / "vault.key",
+    )
+    observed = time_ns() // 1_000_000
+
+    class Client:
+        ledger_reads = 0
+
+        def fetch_balance(self):
+            return {"total": {"USD": 100}, "free": {"USD": 100}}
+
+        def fetch_ledger_entries(self, start, end):
+            self.ledger_reads += 1
+            if self.ledger_reads == 1:
+                return []
+            return [
+                {"id": "trade-out", "type": "trade", "asset": "ZUSD", "amount": "-1", "time": (observed - 1000) / 1000},
+                {"id": "trade-in", "type": "trade", "asset": "ZUSD", "amount": "1", "time": (observed - 1000) / 1000},
+            ]
+
+    center.client = Client()
+    monkeypatch.setattr(center.trader.live_risk_engine, "collect", lambda *args: {
+        "observed_at_ms": observed, "equity_usd": 100, "cash_usd": 100,
+        "total_by_asset": {"USD": 100}, "free_by_asset": {"USD": 100},
+    })
+    with pytest.raises(RuntimeError, match="rechecking Kraken ledger history.*No checkpoint was recorded"):
+        center.check_live_equity_history()
+    assert center.ledger.live_equity_history()["check_count"] == 0
+
+
+def test_equity_check_fetches_only_recent_ledger_window_after_old_checkpoint(tmp_path, monkeypatch):
+    center = WebCommandCenter(
+        tmp_path / "ledger.sqlite3", tmp_path / "vault.json", tmp_path / "vault.key",
+    )
+    observed = time_ns() // 1_000_000
+    hour = 3_600_000
+    center.ledger.record_live_equity_check(
+        observed_at_ms=observed - 26 * hour, equity_usd=100, cash_usd=100,
+        coverage_start_ms=observed - 26 * hour - 1000, entries=[],
+    )
+
+    class Client:
+        def fetch_balance(self):
+            return {"total": {"USD": 100}, "free": {"USD": 100}}
+
+        def fetch_ledger_entries(self, start, end):
+            assert observed // 1000 - 25 * 3600 - 2 <= start <= observed // 1000 - 25 * 3600
+            assert end > observed // 1000
+            return []
+
+    center.client = Client()
+    monkeypatch.setattr(center.trader.live_risk_engine, "collect", lambda *args: {
+        "observed_at_ms": observed, "equity_usd": 100, "cash_usd": 100,
+        "total_by_asset": {"USD": 100}, "free_by_asset": {"USD": 100},
+    })
+    monkeypatch.setattr(center, "state", lambda: {"live_equity_history": center.ledger.live_equity_history()})
+    result = center.check_live_equity_history()
+    assert result["live_equity_history"]["check_count"] == 2
     assert result["live_equity_history"]["risk_authoritative"] is False
 
 
@@ -263,7 +519,7 @@ def test_equity_check_discards_checkpoint_if_balances_move_during_ledger_read(
             "total_by_asset": {"USD": 100}, "free_by_asset": {"USD": 100},
         },
     )
-    with pytest.raises(RuntimeError, match="history check is unavailable"):
+    with pytest.raises(RuntimeError, match="rechecking Kraken balances.*No checkpoint was recorded"):
         center.check_live_equity_history()
     assert client.reads == 2
     assert center.ledger.live_equity_history()["check_count"] == 0
@@ -967,8 +1223,10 @@ def test_shadow_cycle_records_actionable_buy_without_opportunity_label(tmp_path)
     center.ledger.resolve_shadow_observations("BTC/USD", 51_000)
     center.trader.symbols = ["BTC/USD"]
     assert center._live_candidates()[0].resolved_samples == 1
+    assert center.live_readiness()["shadow_validation"]["resolved_samples"] == 1
     center.trader.decisions["BTC/USD"].result.fast_ema = 11
     assert center._live_candidates()[0].resolved_samples == 0
+    assert center.live_readiness()["shadow_validation"]["resolved_samples"] == 0
 
 
 def test_shadow_hold_does_not_record_stale_order_preview(tmp_path):
@@ -994,7 +1252,7 @@ def test_shadow_hold_does_not_record_stale_order_preview(tmp_path):
     assert center.ledger.shadow_observations() == []
 
 
-def test_dashboard_reads_resolved_shadow_rows_from_sqlite(tmp_path):
+def test_dashboard_retains_unversioned_shadow_rows_without_counting_them_for_readiness(tmp_path):
     center = WebCommandCenter(
         tmp_path / "ledger.sqlite3",
         tmp_path / "vault.json",
@@ -1015,4 +1273,6 @@ def test_dashboard_reads_resolved_shadow_rows_from_sqlite(tmp_path):
 
     state = center.state()
 
-    assert state["live_readiness"]["shadow_validation"]["resolved_samples"] == 1
+    assert len(state["shadow_observations"]) == 1
+    assert state["live_readiness"]["shadow_validation"]["resolved_samples"] == 0
+    assert state["live_readiness"]["shadow_validation"]["legacy_samples"] == 1

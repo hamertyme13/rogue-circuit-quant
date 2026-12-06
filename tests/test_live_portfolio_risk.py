@@ -31,6 +31,8 @@ def test_live_buy_requires_verified_history_and_respects_exchange_exposure(tmp_p
 
     snapshot["daily_loss_percent"] = 0.0
     snapshot["drawdown_percent"] = 0.0
+    assert engine.decide(snapshot, "BTC/USD", "buy", 0.005, 100).allowed is False
+    snapshot["risk_authoritative"] = True
     allowed = engine.decide(snapshot, "BTC/USD", "buy", 0.005, 100)
     assert allowed.allowed is True
     assert allowed.approved_notional == pytest.approx(0.5)
@@ -39,6 +41,42 @@ def test_live_buy_requires_verified_history_and_respects_exchange_exposure(tmp_p
     snapshot["daily_loss_percent"] = 0.0
     too_large = engine.decide(snapshot, "BTC/USD", "buy", 0.02, 100)
     assert "Asset exposure limit would be breached." in too_large.reasons
+
+
+def test_sampled_equity_breach_is_an_extra_stop_not_an_unlock(tmp_path):
+    ledger = InvestmentLedger(tmp_path / "ledger.sqlite3")
+    engine = LivePortfolioRiskEngine()
+    hour_ms = 3_600_000
+    start_ms = time_ns() // 1_000_000 - 24 * hour_ms
+    for index in range(25):
+        ledger.record_live_equity_check(
+            observed_at_ms=start_ms + index * hour_ms,
+            equity_usd=100 if index < 24 else 95,
+            cash_usd=80,
+            coverage_start_ms=start_ms - 1000,
+            entries=[],
+        )
+    snapshot = engine.collect(
+        Client({}), ledger,
+        {"total": {"USD": 95}, "free": {"USD": 95}},
+        now_ms=start_ms + 24 * hour_ms,
+    )
+    assert snapshot["sampled_equity_risk"]["coverage_complete"] is True
+    assert "baselines are unavailable" in " ".join(
+        engine.decide(snapshot, "BTC/USD", "buy", 0.005, 100).reasons
+    )
+    snapshot["daily_loss_percent"] = 0.0
+    snapshot["drawdown_percent"] = 0.0
+    snapshot["risk_authoritative"] = True
+    reasons = engine.decide(snapshot, "BTC/USD", "buy", 0.005, 100).reasons
+    assert "Observed 24-hour equity loss reached the daily-loss limit." in reasons
+    snapshot["sampled_equity_risk"] = {
+        "coverage_complete": True,
+        "sampled_daily_loss_percent": 0.0,
+        "sampled_drawdown_percent": 12.0,
+    }
+    reasons = engine.decide(snapshot, "BTC/USD", "buy", 0.005, 100).reasons
+    assert "Observed 24-hour equity drawdown reached the drawdown limit." in reasons
 
 
 def test_live_risk_rejects_stale_or_unpriced_kraken_assets(tmp_path):
@@ -50,6 +88,15 @@ def test_live_risk_rejects_stale_or_unpriced_kraken_assets(tmp_path):
     with pytest.raises(ValueError, match="stale"):
         engine.collect(Client({"BTC/USD": {"bid": 100, "timestamp": now - 120_000}}),
                        ledger, balance, now_ms=now)
+    received = engine.collect(
+        Client({"BTC/USD": {"bid": 100, "timestamp": None, "fetched_at_ms": now}}),
+        ledger, balance, now_ms=now,
+    )
+    assert received["equity_usd"] == pytest.approx(11)
+    with pytest.raises(ValueError, match="stale"):
+        engine.collect(Client({"BTC/USD": {
+            "bid": 100, "timestamp": now - 120_000, "fetched_at_ms": now,
+        }}), ledger, balance, now_ms=now)
     with pytest.raises(KeyError):
         engine.collect(Client({}), ledger, balance, now_ms=now)
     with pytest.raises(ValueError, match="available balances"):
@@ -103,6 +150,7 @@ def test_live_sell_requires_bot_owned_fill_and_free_balance(tmp_path):
     snapshot = engine.collect(client, ledger, balance, now_ms=now)
     snapshot["daily_loss_percent"] = 0.0
     snapshot["drawdown_percent"] = 0.0
+    snapshot["risk_authoritative"] = True
     decision = engine.decide(snapshot, "BTC/USD", "sell", 0.01, 100)
     assert decision.allowed is False
     assert "available asset balance" in " ".join(decision.reasons)

@@ -6,16 +6,35 @@
   <title>Circuit Alpha</title>
   <link rel="stylesheet" href="/styles.css" />
 </head>
-<body>
+<body data-active-view="portfolio">
 <main class="app-shell">
   <header class="topbar">
     <div class="brand"><div class="brand-mark">CA</div><div><p class="eyebrow">Rogue Circuit</p><h1>Circuit Alpha</h1></div></div>
     <div class="header-actions"><div class="status-pill" id="service-status">Loading</div><button class="button icon-button ghost" id="refresh-button" title="Refresh dashboard" aria-label="Refresh dashboard">&#8635;</button></div>
   </header>
 
-  <section class="metrics-grid" id="metrics"></section>
+  <nav class="workspace-tabs" role="tablist" aria-label="Circuit Alpha workspaces">
+    <button class="workspace-tab" role="tab" id="tab-portfolio" aria-controls="view-portfolio" aria-selected="true" data-tab="portfolio">Portfolio</button>
+    <button class="workspace-tab" role="tab" id="tab-markets" aria-controls="view-markets" aria-selected="false" data-tab="markets" tabindex="-1">Markets</button>
+    <button class="workspace-tab" role="tab" id="tab-paper" aria-controls="view-paper" aria-selected="false" data-tab="paper" tabindex="-1">Paper Bot</button>
+    <button class="workspace-tab" role="tab" id="tab-readiness" aria-controls="view-readiness" aria-selected="false" data-tab="readiness" tabindex="-1">Live Readiness</button>
+    <button class="workspace-tab" role="tab" id="tab-diagnostics" aria-controls="view-diagnostics" aria-selected="false" data-tab="diagnostics" tabindex="-1">Diagnostics</button>
+  </nav>
+  <section class="workspace-view" id="view-portfolio" role="tabpanel" aria-labelledby="tab-portfolio" data-view="portfolio"><div class="view-heading"><h2>Portfolio</h2></div></section>
+  <section class="workspace-view" id="view-markets" role="tabpanel" aria-labelledby="tab-markets" data-view="markets"><div class="view-heading"><h2>Markets</h2></div></section>
+  <section class="workspace-view" id="view-paper" role="tabpanel" aria-labelledby="tab-paper" data-view="paper"><div class="view-heading"><h2>Paper Bot</h2></div></section>
+  <section class="workspace-view" id="view-readiness" role="tabpanel" aria-labelledby="tab-readiness" data-view="readiness"><div class="view-heading"><h2>Live Readiness</h2><span>Read-only checks; no order submission</span></div></section>
+  <section class="workspace-view" id="view-diagnostics" role="tabpanel" aria-labelledby="tab-diagnostics" data-view="diagnostics"><div class="view-heading"><h2>Diagnostics</h2></div></section>
 
-  <section class="workflow-strip" aria-label="Trading workflow">
+  <section class="metrics-grid" id="metrics" data-view="portfolio"></section>
+  <div class="attention-line" id="portfolio-attention" data-view="portfolio"><span id="portfolio-attention-text" role="status">Checking account and bot status...</span><button class="attention-action" id="portfolio-attention-action" type="button" hidden>Review</button></div>
+
+  <section class="portfolio-accounts" data-view="portfolio" aria-label="Account and paper values">
+    <div class="portfolio-account"><span>Kraken account value</span><strong id="kraken-account-value">Unavailable</strong><small id="kraken-account-updated">No Kraken snapshot recorded</small></div>
+    <div class="portfolio-account paper"><span>Paper portfolio · simulated</span><strong id="paper-account-value">Unavailable</strong><small id="paper-account-updated">No paper session recorded</small></div>
+  </section>
+
+  <section class="workflow-strip" aria-label="Trading workflow" data-view="paper">
     <div class="workflow-step" id="connection-step"><span>1</span><div><strong>Connect Kraken</strong><small id="credential-mode">Checking</small></div></div>
     <div class="workflow-step" id="scan-step"><span>2</span><div><strong>Scan Markets</strong><small id="market-count">No ranking yet</small></div></div>
     <div class="workflow-step" id="selection-step"><span>3</span><div><strong>Review Selection</strong><small id="bot-symbols">Loading</small></div></div>
@@ -24,23 +43,29 @@
 
   <section class="primary-grid">
     <div class="primary-column">
-      <article class="panel chart-panel">
-        <div class="panel-header"><div><p class="eyebrow">Portfolio</p><h2>Performance Over Time</h2></div><button class="button compact ghost" id="kraken-snapshot-button">Sync Kraken Balance</button></div>
+      <article class="panel chart-panel" data-view="portfolio">
+        <div class="panel-header"><div><p class="eyebrow">Kraken account</p><h2>Account Value Over Time</h2></div><button class="button compact ghost" id="kraken-snapshot-button">Sync Kraken Balance</button></div>
+        <p class="action-result" id="kraken-snapshot-result" role="status" aria-live="polite">No balance sync run yet.</p>
         <canvas id="value-chart" width="960" height="360"></canvas>
       </article>
-      <article class="panel opportunity-panel">
+      <article class="panel chart-panel paper-chart-panel" data-view="portfolio">
+        <div class="panel-header"><div><p class="eyebrow">Simulation</p><h2>Paper Value Over Time</h2></div></div>
+        <canvas id="paper-value-chart" width="960" height="360"></canvas>
+      </article>
+      <article class="panel opportunity-panel" data-view="markets">
         <div class="panel-header"><div><p class="eyebrow">Market Ranking</p><h2>Current Opportunities</h2></div><span class="panel-note">Paper estimates, not guaranteed returns</span></div>
         <div class="table-wrap opportunity-table-wrap"><table><thead><tr><th>Rank</th><th>Market</th><th>Signal</th><th>Confidence</th><th>Score</th><th>Test Profit</th><th>Win Rate</th><th>Drawdown</th></tr></thead><tbody id="opportunities-table"></tbody></table></div>
       </article>
     </div>
 
     <aside class="action-column">
-      <section class="action-section"><div class="section-number">01</div><div class="action-content">
-        <h2>Find Markets</h2><p>Analyze liquid Kraken markets and assign the strongest candidates to paper trading.</p>
+      <section class="action-section" data-view="markets"><div class="section-number">01</div><div class="action-content">
+        <h2>Find Markets</h2>
         <div class="scan-controls"><label>Analyze <input id="scan-limit" type="number" min="2" max="12" value="8" /></label><label>Trade <input id="active-limit" type="number" min="1" max="5" value="3" /></label></div>
         <button class="button primary" id="scan-markets-button">Scan and Select Markets</button>
+        <p class="action-result" id="scan-markets-result" role="status" aria-live="polite">No market scan run yet.</p>
       </div></section>
-      <section class="action-section"><div class="section-number">02</div><div class="action-content">
+      <section class="action-section" data-view="paper"><div class="section-number">02</div><div class="action-content">
         <h2>Run Paper Bot</h2><p id="service-detail">Waiting to start.</p>
         <div class="bot-stats"><div><span>Runs</span><strong id="service-cycles">0</strong></div><div><span>Errors</span><strong id="service-errors">0</strong></div><div><span>Trades</span><strong id="paper-closed-trades">0</strong></div><div><span>Drawdown</span><strong id="paper-drawdown">0.00%</strong></div></div>
         <div class="bot-stats"><div><span>Open Markets</span><strong id="allocation-open">0 / 3</strong></div><div><span>Invested</span><strong id="allocation-invested">$0.00</strong></div><div><span>Exposure</span><strong id="allocation-exposure">0.00%</strong></div><div><span>Protected Cash</span><strong id="allocation-reserve">0.00%</strong></div></div>
@@ -48,7 +73,7 @@
         <button class="button compact ghost" id="run-cycle-button">Run One Test Cycle</button>
         <p class="preview-detail" id="order-preview-detail">No shadow order preview yet.</p>
       </div></section>
-      <section class="action-section safety-section"><div class="section-number">03</div><div class="action-content">
+      <section class="action-section safety-section" data-view="readiness"><div class="section-number">03</div><div class="action-content">
         <h2>Trading Stage</h2>
         <label>Execution Mode
           <select id="execution-mode">
@@ -59,27 +84,17 @@
         </label>
         <button class="button compact accent" id="save-mode-button">Apply Stage</button>
         <p class="gate-message" id="live-gate-message">Live trading remains locked.</p>
+        <p class="readiness-next" id="readiness-next-step">Checking requirements...</p>
         <button class="button compact ghost" id="check-live-account-button">Check Live Readiness</button>
         <p class="preview-detail" id="live-account-check-detail" role="status">No account readiness check run yet.</p>
-        <p class="preview-detail" id="live-order-journal-detail">No live order attempts recorded.</p>
-        <button class="button compact ghost" id="check-live-orders-button">Check Kraken Orders</button>
-        <p class="preview-detail" id="live-order-check-detail" role="status">No order check run yet.</p>
-        <p class="preview-detail" id="live-execution-telemetry-detail">No live execution telemetry recorded.</p>
-        <p class="preview-detail" id="live-risk-decision-detail">No live risk decision recorded.</p>
+        <div class="readiness-checklist" id="readiness-checklist" aria-label="Live readiness checklist"></div>
         <button class="button compact ghost" id="check-live-equity-button">Check Kraken Equity</button>
+        <p class="preview-detail" id="live-equity-check-result" role="status" aria-live="polite">No equity check run yet.</p>
         <label class="toggle-row"><input id="auto-equity-enabled" type="checkbox" /><span>Collect read-only equity checks automatically</span></label>
         <p class="preview-detail" id="auto-equity-detail">Automatic checks are off.</p>
-        <p class="preview-detail" id="live-equity-history-detail">No Kraken equity checks recorded.</p>
-        <label>Order Review
-          <select id="review-live-order" aria-label="Live order to review"></select>
-        </label>
-        <button class="button compact ghost" id="resolve-canceled-order-button" disabled>Resolve Canceled Zero-Fill Order</button>
-        <p class="preview-detail" id="paper-buy-gate-detail">Buy gate diagnostics begin with the next qualified paper run.</p>
-        <div class="bot-stats shadow-stats"><div><span>Shadow Samples</span><strong id="shadow-samples">0</strong></div><div><span>Valid Orders</span><strong id="shadow-valid-rate">0.00%</strong></div><div><span>Profitable</span><strong id="shadow-profit-rate">0.00%</strong></div><div><span>Net Return</span><strong id="shadow-net-return">0.00%</strong></div></div>
-        <p class="preview-detail" id="shadow-evidence-detail">Waiting for fresh Kraken previews.</p>
         <div class="button-row"><button class="button danger" id="emergency-button">Emergency Stop</button><button class="button ghost" id="resume-button">Clear Stop</button></div>
       </div></section>
-      <section class="action-section"><div class="section-number">04</div><div class="action-content">
+      <section class="action-section" data-view="paper"><div class="section-number">04</div><div class="action-content">
         <h2>Daily Paper Session</h2>
         <label class="toggle-row"><input id="daily-enabled" type="checkbox" /><span>Run automatically each day</span></label>
         <label class="toggle-row"><input id="daily-auto-scan" type="checkbox" checked /><span>Refresh and diversify markets first</span></label>
@@ -93,21 +108,38 @@
     </aside>
   </section>
 
+  <section class="diagnostics-panel" data-view="diagnostics" aria-label="Execution diagnostics">
+    <div class="panel-header"><div><p class="eyebrow">Execution</p><h2>Order and Risk History</h2></div></div>
+    <p class="preview-detail" id="live-order-journal-detail">No live order attempts recorded.</p>
+    <button class="button compact ghost" id="check-live-orders-button">Check Kraken Orders</button>
+    <p class="preview-detail" id="live-order-check-detail" role="status">No order check run yet.</p>
+    <p class="preview-detail" id="live-execution-telemetry-detail">No live execution telemetry recorded.</p>
+    <p class="preview-detail" id="live-risk-decision-detail">No live risk decision recorded.</p>
+    <label>Order Review
+      <select id="review-live-order" aria-label="Live order to review"></select>
+    </label>
+    <button class="button compact ghost" id="resolve-canceled-order-button" disabled>Resolve Canceled Zero-Fill Order</button>
+    <p class="preview-detail" id="live-equity-history-detail">No Kraken equity checks recorded.</p>
+    <p class="preview-detail" id="paper-buy-gate-detail">Buy gate diagnostics begin with the next qualified paper run.</p>
+    <div class="bot-stats shadow-stats"><div><span>Shadow Samples</span><strong id="shadow-samples">0</strong></div><div><span>Valid Orders</span><strong id="shadow-valid-rate">0.00%</strong></div><div><span>Profitable</span><strong id="shadow-profit-rate">0.00%</strong></div><div><span>Net Return</span><strong id="shadow-net-return">0.00%</strong></div></div>
+    <p class="preview-detail" id="shadow-evidence-detail">Waiting for fresh Kraken previews.</p>
+  </section>
+
   <section class="system-line" aria-label="System status">
     <span>Mode <strong id="deployment-mode">Loading</strong></span><span>Auth <strong id="auth-mode">Loading</strong></span><span>Notifications <strong id="notification-mode">Loading</strong></span><span>QUID <strong id="target-mode">Loading</strong></span><span>Live Gate <strong id="live-gate-mode">Loading</strong></span><span class="visually-hidden" id="paper-cycles">0</span><span class="visually-hidden" id="paper-growth">0.00%</span>
   </section>
 
   <section class="settings-section">
-    <details class="disclosure" open><summary>Kraken Connection and Permissions</summary><div class="settings-grid">
+    <details class="disclosure" data-view="readiness" open><summary>Kraken Connection and Permissions</summary><div class="settings-grid">
       <div><label>API Key <input id="kraken-api-key" type="password" autocomplete="off" /></label><label>API Secret <input id="kraken-api-secret" type="password" autocomplete="off" /></label><div class="button-row"><button class="button accent" id="save-credentials-button">Save Encrypted Keys</button><button class="button ghost" id="check-kraken-button">Test Connection</button></div></div>
       <div class="readout-grid"><div><span>Held Asset</span><strong id="target-asset-symbol">QUID/USD</strong></div><div><span>Balance</span><strong id="target-asset-balance">0.00000000</strong></div><div><span>Value</span><strong id="target-asset-value">$0.00</strong></div><div><span>Status</span><strong id="target-asset-ready">Locked</strong></div><div class="span-two"><span>API Permissions</span><strong id="permission-status">Not checked</strong></div><button class="button ghost span-two" id="use-target-button">Include QUID Only</button></div>
     </div></details>
 
-    <details class="disclosure"><summary>Risk and Timing</summary><div class="settings-grid three-column"><label>Maximum Per Trade ($) <input id="max-order" type="number" min="0" step="0.01" /></label><label>Minimum Confidence <input id="min-confidence" type="number" min="0" max="1" step="0.01" /></label><label>Seconds Between Cycles <input id="loop-seconds" type="number" min="1" step="1" /></label><label>Maximum Open Markets <input id="max-open-positions" type="number" min="1" max="10" step="1" /></label><label>Total Exposure (%) <input id="max-portfolio-exposure" type="number" min="1" max="100" step="1" /></label><label>Per-Market Exposure (%) <input id="max-asset-exposure" type="number" min="1" max="100" step="1" /></label><label>Protected Cash (%) <input id="min-cash-reserve" type="number" min="0" max="99" step="1" /></label></div><button class="button compact accent" id="save-settings-button">Save Risk Settings</button></details>
+    <details class="disclosure" data-view="paper"><summary>Risk and Timing</summary><div class="settings-grid three-column"><label>Maximum Per Trade ($) <input id="max-order" type="number" min="0" step="0.01" /></label><label>Minimum Confidence <input id="min-confidence" type="number" min="0" max="1" step="0.01" /></label><label>Seconds Between Cycles <input id="loop-seconds" type="number" min="1" step="1" /></label><label>Maximum Open Markets <input id="max-open-positions" type="number" min="1" max="10" step="1" /></label><label>Total Exposure (%) <input id="max-portfolio-exposure" type="number" min="1" max="100" step="1" /></label><label>Per-Market Exposure (%) <input id="max-asset-exposure" type="number" min="1" max="100" step="1" /></label><label>Protected Cash (%) <input id="min-cash-reserve" type="number" min="0" max="99" step="1" /></label></div><button class="button compact accent" id="save-settings-button">Save Risk Settings</button></details>
 
-    <details class="disclosure"><summary>Investment Tracking</summary><div class="settings-grid"><label>Amount <input id="ledger-amount" type="number" min="0" step="0.01" /></label><label>Note <input id="ledger-note" type="text" /></label></div><div class="button-row"><button class="button accent" id="deposit-button">Add Deposit</button><button class="button ghost" id="withdraw-button">Add Withdrawal</button></div></details>
+    <details class="disclosure" data-view="portfolio"><summary>Investment Tracking</summary><div class="settings-grid"><label>Amount <input id="ledger-amount" type="number" min="0" step="0.01" /></label><label>Note <input id="ledger-note" type="text" /></label></div><div class="button-row"><button class="button accent" id="deposit-button">Add Deposit</button><button class="button ghost" id="withdraw-button">Add Withdrawal</button></div></details>
 
-    <details class="disclosure records-disclosure"><summary>Trading Records and Diagnostics</summary><div class="tables-grid">
+    <details class="disclosure records-disclosure" data-view="diagnostics"><summary>Research and Records</summary><div class="tables-grid">
       <article class="table-panel"><h2>Trades</h2><div class="table-wrap"><table><thead><tr><th>Market</th><th>Side</th><th>Quantity</th><th>Price</th><th>PnL</th><th>Version</th></tr></thead><tbody id="trades-table"></tbody></table></div></article>
       <article class="table-panel"><h2>Strategy Performance</h2><div class="table-wrap"><table><thead><tr><th>Market</th><th>Strategy</th><th>Score</th><th>Profit</th><th>Win</th><th>DD</th><th>Trades</th></tr></thead><tbody id="strategies-table"></tbody></table></div></article>
       <article class="table-panel"><h2>Strategy Versions</h2><div class="table-wrap"><table><thead><tr><th>Strategy</th><th>Model</th><th>Version</th><th>Stage</th><th>Paper Trades</th><th>Paper PnL</th><th>Shadow Samples</th><th>Recorded</th></tr></thead><tbody id="strategy-versions-table"></tbody></table></div></article>

@@ -9,27 +9,65 @@ import pandas as pd
 from ai.strategy_analysis import StrategyAnalyst
 from backtesting.engine import BacktestEngine
 from backtesting.metrics import PerformanceMetrics
+from config import LIVE_SLIPPAGE_RATE, LIVE_TAKER_FEE_RATE
 from optimization.optimizer import StrategyOptimizer
 from risk.portfolio import Portfolio
 
 
+def average_deployed_fraction(portfolio, window_ms):
+    """Average entry notional held between candle closes, relative to starting cash."""
+    return float(sum(
+        trade.entry_notional * (trade.exit_time - trade.entry_time).total_seconds() * 1000
+        for trade in portfolio.closed_trades
+    ) / (portfolio.starting_balance * window_ms))
+
+
+def execution_attribution(portfolio):
+    """Decompose the existing simulated round trips without changing fills or sizing."""
+    gross = fees = slippage = 0.0
+    rate = portfolio.slippage_rate
+    for trade in portfolio.closed_trades:
+        raw_entry = trade.entry_price / (1 + rate)
+        raw_exit = trade.exit_price / (1 - rate)
+        gross += (raw_exit - raw_entry) * trade.quantity
+        fees += trade.entry_fee + trade.exit_fee
+        slippage += ((trade.entry_price - raw_entry) + (raw_exit - trade.exit_price)) * trade.quantity
+    return {
+        key: float(value / portfolio.starting_balance)
+        for key, value in {
+            "gross_return_fraction": gross,
+            "fee_drag_fraction": fees,
+            "slippage_drag_fraction": slippage,
+            "turnover_fraction": sum(
+                (trade.entry_price + trade.exit_price) * trade.quantity
+                for trade in portfolio.closed_trades
+            ),
+        }.items()
+    }
+
+
 class WalkForwardValidator:
-    VERSION = "walk-forward-v1"
+    VERSION = "walk-forward-v2"
 
     def __init__(
         self, optimizer=None, analyst=None, *, train_bars=120,
         test_bars=60, folds=2, interval_ms=300_000,
+        taker_fee_rate=LIVE_TAKER_FEE_RATE, slippage_rate=LIVE_SLIPPAGE_RATE,
     ):
         if train_bars < 50 or test_bars < 1 or not 1 <= folds <= 5 or interval_ms < 1:
             raise ValueError("Walk-forward window settings are invalid.")
-        self.optimizer = optimizer or StrategyOptimizer()
+        self.costs = {
+            "taker_fee_rate": taker_fee_rate,
+            "slippage_rate": slippage_rate,
+        }
+        self.optimizer = optimizer or StrategyOptimizer(**self.costs)
         self.analyst = analyst or StrategyAnalyst()
         self.train_bars = train_bars
         self.test_bars = test_bars
         self.folds = folds
         self.interval_ms = interval_ms
 
-    def evaluate(self, symbol: str, candles: pd.DataFrame) -> dict:
+    def evaluate(self, symbol: str, candles: pd.DataFrame, *, include_exposure=False) -> dict:
         if not isinstance(symbol, str) or not symbol.endswith("/USD"):
             raise ValueError("Walk-forward validation requires a USD market.")
         if not isinstance(candles, pd.DataFrame) or not {"timestamp", "close"}.issubset(candles):
@@ -64,6 +102,8 @@ class WalkForwardValidator:
             else {"optimizer": type(self.optimizer).__name__}
         )
         configuration = {
+            "validator_version": self.VERSION,
+            "execution_costs": dict(self.costs),
             "search_space": search_space,
             "ranking_version": "momentum-ranker-v1",
             "model_version": "momentum-v1",
@@ -96,7 +136,7 @@ class WalkForwardValidator:
                 continue
             identity = decision.identity()
             portfolio = BacktestEngine(
-                decision.build_strategy(), Portfolio(),
+                decision.build_strategy(), Portfolio(**self.costs),
             ).run(
                 frame.iloc[:test_end].copy(), trade_start_index=train_end,
                 mark_to_market=True, close_at_end=True,
@@ -122,6 +162,12 @@ class WalkForwardValidator:
                     "drawdown_fraction": decision.result.drawdown,
                 },
                 "out_of_sample": {
+                    **({
+                        "average_deployed_fraction": average_deployed_fraction(
+                            portfolio, self.test_bars * self.interval_ms,
+                        ),
+                        **execution_attribution(portfolio),
+                    } if include_exposure else {}),
                     "closed_trades": closed,
                     "net_profit_usd": metrics.total_profit(),
                     "return_fraction": (

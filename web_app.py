@@ -8,7 +8,7 @@ from pathlib import Path
 from threading import Lock, RLock, Timer
 from urllib.parse import urlparse
 
-from accounting.ledger import InvestmentLedger
+from accounting.ledger import InvestmentLedger, LIVE_EQUITY_LOOKBACK_MS
 from accounting.valuation import KrakenBalanceValuator
 from ai.strategy_analysis import StrategyDecision
 from analytics.chart_data import ChartDataBuilder
@@ -28,6 +28,8 @@ from config import (
     MAX_OPEN_POSITIONS,
     MAX_PORTFOLIO_EXPOSURE,
     MAX_ASSET_EXPOSURE,
+    MAX_DAILY_LOSS,
+    MAX_DRAWDOWN,
     MIN_CASH_RESERVE,
     MAX_ORDER_NOTIONAL,
     LIMITED_LIVE_MAX_SESSION_ORDERS,
@@ -69,6 +71,7 @@ from live.shadow_validation import (
     ShadowTradingValidator,
     ShadowValidationConfig,
 )
+from live.strategy_registry import LIMITED_LIVE_CANDIDATE
 from live.trader import AutomatedKrakenTrader
 from models.constants import BUY, HOLD, SELL
 from live.execution_safety import (
@@ -215,7 +218,7 @@ class WebCommandCenter:
 
             target_asset = self.target_asset_status()
             market_health = self._market_health()
-            live_candidates = self._live_candidates(market_health)
+            live_candidates = self._live_candidates(self._market_health(current_only=True))
 
             return {
                 "summary": summary,
@@ -275,6 +278,12 @@ class WebCommandCenter:
                     asdict(snapshot)
                     for snapshot in self.ledger.snapshots(
                         sources=REAL_ACCOUNT_SOURCES,
+                    )
+                ],
+                "paper_snapshots": [
+                    asdict(snapshot)
+                    for snapshot in self.ledger.snapshots(
+                        sources=("browser_paper_trader",),
                     )
                 ],
                 "transactions": [
@@ -401,26 +410,47 @@ class WebCommandCenter:
         if not self.equity_check_lock.acquire(blocking=False):
             raise RuntimeError("A Kraken equity check is already running.")
         try:
+            stage = "fetching Kraken balances"
             try:
                 balance = self.client.fetch_balance()
+                stage = "verifying open orders and USD quotes"
                 snapshot = self.trader.live_risk_engine.collect(
                     self.client, self.ledger, balance,
                 )
                 observed_at_ms = snapshot["observed_at_ms"]
                 first = self.ledger.live_equity_history()["first_observed_at_ms"]
-                start = max(1, (first // 1000 - 1) if first else (observed_at_ms // 1000 - 86_400))
+                coverage_floor_ms = max(1, observed_at_ms - LIVE_EQUITY_LOOKBACK_MS)
+                start_ms = max(first, coverage_floor_ms) if first else coverage_floor_ms
+                start = max(1, start_ms // 1000 - 1)
                 # Include the entire observation second; later events fail checkpoint validation.
                 end = (observed_at_ms + 999) // 1000 + 1
+                stage = "reading Kraken ledger history"
                 entries = self.client.fetch_ledger_entries(start, end)
+                stage = "rechecking Kraken balances"
                 final_balance = self.client.fetch_balance()
                 self.trader.live_risk_engine.assert_balance_unchanged(
                     snapshot, final_balance,
                 )
+                stage = "rechecking Kraken ledger history"
+                confirmed_entries = self.client.fetch_ledger_entries(start, end)
+                original_by_id = {entry["id"]: entry for entry in entries}
+                confirmed_by_id = {entry["id"]: entry for entry in confirmed_entries}
+                if (
+                    len(original_by_id) != len(entries)
+                    or len(confirmed_by_id) != len(confirmed_entries)
+                    or original_by_id != confirmed_by_id
+                ):
+                    raise ValueError("Kraken ledger changed during the equity check.")
+                stage = "rechecking Kraken balances after ledger confirmation"
+                self.trader.live_risk_engine.assert_balance_unchanged(
+                    snapshot, self.client.fetch_balance(),
+                )
             except Exception as exc:
                 raise RuntimeError(
-                    "Kraken equity history check is unavailable; verify account access, "
-                    "ledger permission, quotes, open orders, and balance stability."
+                    f"Kraken equity history check is unavailable while {stage}. "
+                    "No checkpoint was recorded. Check the Kraken connection and API permissions."
                 ) from exc
+            stage = "recording the verified checkpoint"
             self.ledger.record_live_equity_check(
                 observed_at_ms=observed_at_ms,
                 equity_usd=snapshot["equity_usd"],
@@ -487,6 +517,7 @@ class WebCommandCenter:
             "equity_usd": None,
             "free_cash_usd": None,
             "reasons": list(readiness["reasons"]),
+            "check_groups": {name: list(items) for name, items in readiness["check_groups"].items()},
             "message": "Read-only account check; no order was validated or submitted.",
         }
         if not self.client.has_credentials:
@@ -504,15 +535,24 @@ class WebCommandCenter:
                     else "Kraken API permissions could not be verified."
                 ),
             }
-            report["reasons"] = list(self.live_readiness()["reasons"])
+            readiness = self.live_readiness()
+            report["reasons"] = list(readiness["reasons"])
+            report["check_groups"] = {
+                name: list(items) for name, items in readiness["check_groups"].items()
+            }
         except Exception:
-            report["reasons"].append("Kraken API permissions could not be verified.")
+            reason = "Kraken API permissions could not be verified."
+            report["reasons"].append(reason)
+            report["check_groups"]["Account"].append(reason)
         try:
+            stage = "fetching Kraken balances"
             balance = self.client.fetch_balance()
+            stage = "verifying open orders and USD quotes"
             snapshot = self.trader.live_risk_engine.collect(
                 self.client, self.ledger, balance,
             )
             report["account_checked"] = True
+            stage = "rechecking Kraken balances"
             self.trader.live_risk_engine.assert_balance_unchanged(
                 snapshot, self.client.fetch_balance(),
             )
@@ -520,10 +560,14 @@ class WebCommandCenter:
             report["equity_usd"] = snapshot["equity_usd"]
             report["free_cash_usd"] = snapshot["free_cash_usd"]
             report["account_stable"] = True
+            if snapshot["free_cash_usd"] <= 0:
+                reason = "No available Kraken USD for a first live buy."
+                report["reasons"].append(reason)
+                report["check_groups"]["Account"].append(reason)
         except Exception:
-            report["reasons"].append(
-                "Kraken balances, open orders, quotes, or balance stability could not be verified."
-            )
+            reason = f"Account check failed while {stage}. Verify the Kraken connection and try again."
+            report["reasons"].append(reason)
+            report["check_groups"]["Account"].append(reason)
         return {"account_check": report}
 
     def set_execution_mode(self, payload):
@@ -908,24 +952,30 @@ class WebCommandCenter:
             )
         return opportunities, selected
 
-    def _market_health(self):
+    def _market_health(self, current_only=False):
         return self.market_health_engine.evaluate(
             self.ledger.shadow_observations(),
             self.ledger.trades(limit=500),
+            strategy_versions=(
+                self._current_strategy_versions() if current_only else None
+            ),
         )
 
     def _live_candidates(self, health_by_symbol=None):
-        versions = {
-            symbol: decision.identity()["version_hash"]
-            for symbol, decision in self.trader.decisions.items()
-            if isinstance(decision, StrategyDecision)
-        }
         return self.live_candidate_evaluator.evaluate(
             self.trader.symbols,
-            health_by_symbol or self._market_health(),
+            health_by_symbol if health_by_symbol is not None else self._market_health(current_only=True),
             self.ledger.shadow_observations(),
-            strategy_versions=versions,
+            strategy_versions=self._current_strategy_versions(),
         )
+
+    def _current_strategy_versions(self):
+        return {
+            symbol: decision.identity()["version_hash"]
+            for symbol, decision in self.trader.decisions.items()
+            if symbol in self.trader.symbols
+            if isinstance(decision, StrategyDecision)
+        }
 
     def _allocation_status(self):
         portfolio = self.trader.portfolio
@@ -936,6 +986,7 @@ class WebCommandCenter:
             "max_open_positions": self.trader.allocator.max_open_positions,
             "invested": invested,
             "cash": float(portfolio.cash),
+            "equity": equity,
             "exposure": invested / equity if equity else 0.0,
             "max_portfolio_exposure": (
                 self.trader.allocator.max_portfolio_exposure
@@ -1438,30 +1489,39 @@ class WebCommandCenter:
             evidence=self.paper_evidence,
         )
         shadow_validation = self.shadow_validator.evaluate(
-            self.ledger.shadow_observations()
+            self.ledger.shadow_observations(),
+            strategy_versions=self._current_strategy_versions(),
         )
         candidate_reports = self._live_candidates()
         eligible_candidates = [
             report for report in candidate_reports if report.eligible
         ]
-        reasons = list(validation.reasons)
-        reasons.extend(shadow_validation.reasons)
+        groups = {
+            "Account": [],
+            "Strategy": [*validation.reasons, *shadow_validation.reasons],
+            "Risk history": [],
+            "Deployment": [],
+        }
+
+        def block(group, reason):
+            groups[group].append(reason)
+
         credentials_configured = self.credential_vault.status()[
             "kraken_configured"
         ]
         emergency_stop_clear = not self.trader.kill_switch.active()
 
         if not credentials_configured:
-            reasons.append("Kraken credentials are not configured.")
+            block("Account", "Kraken credentials are not configured.")
 
         if not eligible_candidates:
-            reasons.append(
+            block("Strategy",
                 "No selected market has passed the per-market promotion gate."
             )
 
         reviewed_versions = {
             row["version_hash"] for row in self.ledger.strategy_versions()
-            if row["stage"] in {"LIMITED_LIVE_CANDIDATE", "LIMITED_LIVE"}
+            if row["stage"] == LIMITED_LIVE_CANDIDATE
         }
         strategy_promoted_symbols = {
             report.symbol for report in eligible_candidates
@@ -1470,34 +1530,48 @@ class WebCommandCenter:
             in reviewed_versions
         }
         if not strategy_promoted_symbols:
-            reasons.append(
+            block("Strategy",
                 "No current strategy configuration has passed promotion review."
             )
 
         if not self.deployment_mode.live_trading_allowed:
-            reasons.append("Deployment mode does not allow live trading.")
+            block("Deployment", "Deployment mode does not allow live trading.")
 
         permissions_safe = self.kraken_permission_status["safe_for_live"]
         if not permissions_safe:
-            reasons.append(self.kraken_permission_status["message"])
+            block("Account", self.kraken_permission_status["message"])
 
         if not ALLOW_LIVE_TRADING:
-            reasons.append("Live order submission is disabled by configuration.")
+            block("Deployment", "Live order submission is disabled by configuration.")
 
-        reasons.append(
-            "Verified Kraken daily-loss and drawdown baselines are unavailable."
-        )
+        equity_window = self.ledger.live_equity_window()
+        if equity_window["coverage_complete"]:
+            if equity_window["sampled_daily_loss_percent"] >= MAX_DAILY_LOSS * 100:
+                block("Risk history", "Observed 24-hour equity loss reached the daily-loss limit.")
+            if equity_window["sampled_drawdown_percent"] >= MAX_DRAWDOWN * 100:
+                block("Risk history", "Observed 24-hour equity drawdown reached the drawdown limit.")
+        if not equity_window["coverage_complete"]:
+            block("Risk history",
+                "Verified Kraken daily-loss and drawdown baselines are unavailable: "
+                + " ".join(equity_window["reasons"])
+            )
+        else:
+            block("Risk history",
+                "Verified Kraken daily-loss and drawdown baselines are unavailable: "
+                + " ".join(equity_window["authority_blockers"])
+            )
 
         journal_reason = self.ledger.live_order_block_reason(
             self.trader.live_session_id if self.trader.mode == LIMITED_LIVE else None,
             LIMITED_LIVE_MAX_SESSION_ORDERS,
         )
         if journal_reason:
-            reasons.append(journal_reason)
+            block("Risk history", journal_reason)
 
         if not emergency_stop_clear:
-            reasons.append("Emergency stop is active.")
+            block("Risk history", "Emergency stop is active.")
 
+        reasons = [reason for items in groups.values() for reason in items]
         ready = not reasons
 
         return {
@@ -1529,6 +1603,7 @@ class WebCommandCenter:
             },
             "shadow_validation": asdict(shadow_validation),
             "reasons": reasons,
+            "check_groups": groups,
             "message": (
                 "Live deployment gates are satisfied."
                 if ready
@@ -2229,7 +2304,18 @@ class RogueCircuitRequestHandler(BaseHTTPRequestHandler):
 
         parsed = urlparse(self.path)
 
+        if not self._local_request_origin():
+            self._send_json({"error": "Local access only."}, HTTPStatus.FORBIDDEN)
+            return
+
+        if parsed.path == "/api/health":
+            self._send_json({"status": "ok", "app": "circuit-alpha"})
+            return
+
         if parsed.path == "/api/state":
+            if not self._authorized():
+                self._send_json({"error": "Unauthorized."}, HTTPStatus.UNAUTHORIZED)
+                return
             self._send_json(APP_STATE.state())
             return
 
@@ -2239,7 +2325,18 @@ class RogueCircuitRequestHandler(BaseHTTPRequestHandler):
 
         parsed = urlparse(self.path)
 
+        if not self._local_request_origin():
+            self._send_head("application/json", HTTPStatus.FORBIDDEN)
+            return
+
+        if parsed.path == "/api/health":
+            self._send_head("application/json")
+            return
+
         if parsed.path == "/api/state":
+            if not self._authorized():
+                self._send_head("application/json", HTTPStatus.UNAUTHORIZED)
+                return
             self._send_head(
                 "application/json",
                 HTTPStatus.OK,
@@ -2254,13 +2351,32 @@ class RogueCircuitRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self):
 
         parsed = urlparse(self.path)
-        payload = self._read_json()
 
         if not self._authorized():
             self._send_json(
                 {"error": "Unauthorized."},
                 HTTPStatus.UNAUTHORIZED,
             )
+            return
+
+        if not self._local_request_origin():
+            self._send_json({"error": "Cross-origin commands are not allowed."}, HTTPStatus.FORBIDDEN)
+            return
+
+        if self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower() != "application/json":
+            self._send_json({"error": "JSON content type is required."}, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+            return
+
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+            if length < 0 or length > 65536:
+                self._send_json({"error": "Request body is too large."}, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+                return
+            payload = self._read_json(length)
+            if not isinstance(payload, dict):
+                raise ValueError("JSON object is required.")
+        except (TypeError, ValueError, UnicodeError) as exc:
+            self._send_json({"error": f"Invalid JSON request: {exc}"}, HTTPStatus.BAD_REQUEST)
             return
 
         try:
@@ -2378,15 +2494,22 @@ class RogueCircuitRequestHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", "0")
         self.end_headers()
 
-    def _read_json(self):
-
-        length = int(self.headers.get("Content-Length", "0"))
+    def _read_json(self, length):
 
         if length == 0:
             return {}
 
         raw = self.rfile.read(length)
         return json.loads(raw.decode("utf-8"))
+
+    def _local_request_origin(self):
+        host = self.headers.get("Host", "")
+        port = self.server.server_address[1]
+        allowed = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+        if host not in allowed:
+            return False
+        origin = self.headers.get("Origin")
+        return not origin or origin in {f"http://{value}" for value in allowed}
 
     def _authorized(self):
 
@@ -2413,6 +2536,9 @@ class RogueCircuitRequestHandler(BaseHTTPRequestHandler):
 
 
 def run(host="127.0.0.1", port=8765):
+
+    if host not in {"127.0.0.1", "::1", "localhost"}:
+        raise ValueError("The built-in trading server may bind only to loopback.")
 
     server = ThreadingHTTPServer(
         (host, port),

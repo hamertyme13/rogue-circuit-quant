@@ -136,6 +136,9 @@ def test_sampled_window_adjusts_flows_but_never_authorizes_risk(tmp_path):
     assert report["coverage_complete"] is True
     assert report["sampled_daily_loss_percent"] == pytest.approx(5)
     assert report["sampled_drawdown_percent"] == pytest.approx(5)
+    assert report["daily_loss_baseline_usd"] == pytest.approx(100)
+    assert report["drawdown_peak_baseline_usd"] == pytest.approx(100)
+    assert report["baseline_observed_at_ms"] == start
     assert report["risk_authoritative"] is False
     assert "not atomic" in " ".join(report["authority_blockers"])
 
@@ -152,5 +155,33 @@ def test_sampled_window_rejects_gaps_and_stale_checks(tmp_path):
     assert report["coverage_complete"] is False
     assert "gap" in " ".join(report["reasons"])
     assert report["sampled_daily_loss_percent"] is None
+    assert report["daily_loss_baseline_usd"] is None
+    assert report["drawdown_peak_baseline_usd"] is None
     stale = ledger.live_equity_window(now_ms=start + 25 * 3_600_000)
     assert "stale" in " ".join(stale["reasons"])
+
+
+def test_equity_check_can_roll_past_old_ledger_history_without_losing_recent_continuity(tmp_path):
+    ledger = InvestmentLedger(tmp_path / "ledger.sqlite3")
+    hour = 3_600_000
+    first = 100 * hour
+    recent = first + 26 * hour
+    ledger.record_live_equity_check(
+        observed_at_ms=first, equity_usd=100, cash_usd=100,
+        coverage_start_ms=first - 1000,
+        entries=[entry("old-trade", "trade", "ZUSD", -1, (first - 500) / 1000)],
+    )
+    ledger.record_live_equity_check(
+        observed_at_ms=recent, equity_usd=100, cash_usd=100,
+        coverage_start_ms=recent - 25 * hour - 1000, entries=[],
+    )
+    flow = entry("recent-deposit", "deposit", "USD", 10, (recent + hour) / 1000)
+    ledger.record_live_equity_check(
+        observed_at_ms=recent + hour, equity_usd=110, cash_usd=110,
+        coverage_start_ms=recent - 1000, entries=[flow],
+    )
+    with pytest.raises(ValueError, match="omitted a recorded cash flow"):
+        ledger.record_live_equity_check(
+            observed_at_ms=recent + 2 * hour, equity_usd=110, cash_usd=110,
+            coverage_start_ms=recent - 1000, entries=[],
+        )

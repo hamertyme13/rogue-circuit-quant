@@ -5,6 +5,7 @@ Responsible only for communicating with Kraken.
 """
 
 import ccxt
+from time import time_ns
 
 from config import (
     KRAKEN_API_KEY,
@@ -83,7 +84,10 @@ class KrakenClient:
         symbol: str,
     ):
         """Get current ticker."""
-        return self.exchange.fetch_ticker(symbol)
+        ticker = self.exchange.fetch_ticker(symbol)
+        if not isinstance(ticker, dict):
+            return ticker
+        return {**ticker, "fetched_at_ms": time_ns() // 1_000_000}
 
     def fetch_tickers(self, symbols=None):
         """Get tickers used to rank a bounded market scan."""
@@ -171,7 +175,11 @@ class KrakenClient:
             if cursor:
                 params["cursor"] = cursor
             payload = self.exchange.request("Ledgers", "private", "POST", params)
-            if not isinstance(payload, dict) or payload.get("error"):
+            if (
+                not isinstance(payload, dict)
+                or not isinstance(payload.get("error"), list)
+                or payload["error"]
+            ):
                 raise RuntimeError("Kraken ledger request failed.")
             result = payload.get("result")
             if not isinstance(result, dict) or not isinstance(result.get("ledger"), dict):
@@ -180,8 +188,10 @@ class KrakenClient:
                 if not ledger_id or ledger_id in seen_ids or not isinstance(row, dict):
                     raise RuntimeError("Kraken ledger pagination is inconsistent.")
                 seen_ids.add(ledger_id)
-                entries.append({"id": ledger_id, **row})
-            page_cursor = result.get("cursor") or {}
+                if "id" in row and row["id"] != ledger_id:
+                    raise RuntimeError("Kraken ledger identity is inconsistent.")
+                entries.append({**row, "id": ledger_id})
+            page_cursor = result.get("cursor")
             if not isinstance(page_cursor, dict):
                 raise RuntimeError("Kraken ledger cursor is invalid.")
             cursor = page_cursor.get("next")

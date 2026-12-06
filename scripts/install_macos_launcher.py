@@ -5,6 +5,7 @@ import shutil
 import stat
 import struct
 import subprocess
+import tempfile
 import zlib
 from pathlib import Path
 
@@ -30,9 +31,20 @@ def main():
 
     target_dir = Path(args.target).expanduser()
     app_path = target_dir / f"{APP_NAME}.app"
-
-    create_app_bundle(app_path)
-    service_path = install_background_service()
+    target_dir.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=".circuit-alpha-install-", dir=target_dir) as staging:
+        staged_app = Path(staging) / f"{APP_NAME}.app"
+        previous_app = Path(staging) / "previous.app"
+        create_app_bundle(staged_app)
+        service_path = install_background_service()
+        if app_path.exists():
+            app_path.rename(previous_app)
+        try:
+            staged_app.rename(app_path)
+        except Exception:
+            if previous_app.exists():
+                previous_app.rename(app_path)
+            raise
     print(f"Installed {APP_NAME} at {app_path}")
     print(f"Installed daily background service at {service_path}")
     return 0
@@ -65,12 +77,7 @@ def install_background_service() -> Path:
     log_dir.mkdir(parents=True, exist_ok=True)
     payload = {
         "Label": SERVICE_ID,
-        "ProgramArguments": [
-            "/usr/bin/arch",
-            "-arm64",
-            str(python),
-            str(ROOT / "web_app.py"),
-        ],
+        "ProgramArguments": [str(python), str(ROOT / "web_app.py")],
         "WorkingDirectory": str(ROOT),
         "RunAtLoad": True,
         "KeepAlive": True,
@@ -127,15 +134,10 @@ mkdir -p "$LOG_DIR"
 cd "$ROOT" || exit 1
 echo "---- $(/bin/date) launcher start ----" >> "$LOG_FILE"
 
-PYTHON="$ROOT/venv/bin/python"
-if [ ! -x "$PYTHON" ]; then
-  PYTHON="$(command -v python3)"
-fi
-echo "Using Python: $PYTHON" >> "$LOG_FILE"
-
 server_is_stable() {{
   for _ in 1 2 3; do
-    /usr/bin/curl -fsS "http://127.0.0.1:$PORT/api/state" >/dev/null 2>&1 || return 1
+    /usr/bin/curl -fsS "http://127.0.0.1:$PORT/api/health" 2>/dev/null \
+      | /usr/bin/grep -Fq '"app": "circuit-alpha"' || return 1
     /bin/sleep 0.35
   done
   return 0
@@ -147,29 +149,24 @@ if server_is_stable; then
   exit 0
 fi
 
-if /usr/bin/arch -arm64 "$PYTHON" -c "import ccxt, cryptography" >> "$LOG_FILE" 2>&1; then
-  echo "Starting hidden app server with arm64 Python" >> "$LOG_FILE"
-  /usr/bin/arch -arm64 "$PYTHON" "$ROOT/web_app.py" >> "$LOG_FILE" 2>&1 &
-else
-  echo "Starting hidden app server with default Python" >> "$LOG_FILE"
-  "$PYTHON" "$ROOT/web_app.py" >> "$LOG_FILE" 2>&1 &
+if /usr/sbin/lsof -nP -iTCP:$PORT -sTCP:LISTEN >/dev/null 2>&1; then
+  echo "Port $PORT is occupied by another process; Circuit Alpha did not open it." >> "$LOG_FILE"
+  exit 1
 fi
-SERVER_PID=$!
 
-trap '/bin/kill "$SERVER_PID" >/dev/null 2>&1 || true' TERM INT EXIT
-
-for _ in {{1..80}}; do
+if ! /bin/launchctl kickstart "gui/$(/usr/bin/id -u)/{SERVICE_ID}" >> "$LOG_FILE" 2>&1; then
+  echo "Circuit Alpha background service is not installed; re-run the launcher installer." >> "$LOG_FILE"
+  exit 1
+fi
+for _ in {{1..20}}; do
   if server_is_stable; then
-    echo "Server is ready on $PORT" >> "$LOG_FILE"
+    echo "Background service is ready on $PORT" >> "$LOG_FILE"
     /usr/bin/open "http://127.0.0.1:$PORT"
-    wait "$SERVER_PID"
-    exit $?
+    exit 0
   fi
   /bin/sleep 0.25
 done
-
-echo "Server did not respond before timeout" >> "$LOG_FILE"
-/bin/kill "$SERVER_PID" >/dev/null 2>&1 || true
+echo "Circuit Alpha background service did not become healthy; check background-service.log." >> "$LOG_FILE"
 exit 1
 """
     path.write_text(script, encoding="utf-8")

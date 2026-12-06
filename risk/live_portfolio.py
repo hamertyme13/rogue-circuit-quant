@@ -72,6 +72,8 @@ class LivePortfolioRiskEngine:
             if not isinstance(ticker, dict):
                 raise ValueError(f"Kraken {asset}/USD ticker is unavailable.")
             timestamp = ticker.get("timestamp")
+            if timestamp is None:
+                timestamp = ticker.get("fetched_at_ms")
             bid = float(ticker.get("bid") or 0)
             if (
                 not isinstance(timestamp, (int, float))
@@ -109,6 +111,8 @@ class LivePortfolioRiskEngine:
             },
             "daily_loss_percent": None,
             "drawdown_percent": None,
+            "risk_authoritative": False,
+            "sampled_equity_risk": ledger.live_equity_window(now_ms=now_ms),
         }
 
     def assert_balance_unchanged(self, snapshot: dict, balance: dict) -> None:
@@ -154,7 +158,7 @@ class LivePortfolioRiskEngine:
         asset = symbol.split("/")[0]
         loss = snapshot["daily_loss_percent"]
         drawdown = snapshot["drawdown_percent"]
-        if any(
+        if snapshot.get("risk_authoritative") is not True or any(
             value is None or not isfinite(value) or value < 0
             for value in (loss, drawdown)
         ):
@@ -164,6 +168,22 @@ class LivePortfolioRiskEngine:
                 reasons.append("Daily loss limit reached.")
             if drawdown >= self.thresholds["max_drawdown"]:
                 reasons.append("Drawdown limit reached.")
+        sampled = snapshot.get("sampled_equity_risk")
+        if isinstance(sampled, dict) and sampled.get("coverage_complete"):
+            sampled_loss = sampled.get("sampled_daily_loss_percent")
+            sampled_drawdown = sampled.get("sampled_drawdown_percent")
+            if (
+                isinstance(sampled_loss, (int, float))
+                and isfinite(sampled_loss)
+                and sampled_loss >= self.thresholds["max_daily_loss"] * 100
+            ):
+                reasons.append("Observed 24-hour equity loss reached the daily-loss limit.")
+            if (
+                isinstance(sampled_drawdown, (int, float))
+                and isfinite(sampled_drawdown)
+                and sampled_drawdown >= self.thresholds["max_drawdown"] * 100
+            ):
+                reasons.append("Observed 24-hour equity drawdown reached the drawdown limit.")
         if side == "buy":
             projected_cost = notional * (
                 1 + self.thresholds["fee_rate"] + self.thresholds["slippage_rate"]

@@ -66,7 +66,7 @@ def test_strategy_registry_is_immutable_and_does_not_auto_promote(tmp_path):
 
     with pytest.raises(ValueError, match="hash"):
         ledger.register_strategy_version({**first, "version_hash": second["version_hash"]})
-    with pytest.raises(ValueError, match="not yet available"):
+    with pytest.raises(ValueError, match="Out-of-Sample"):
         ledger.record_strategy_stage(first["version_hash"], "LIMITED_LIVE_CANDIDATE", "ranked", {})
     with pytest.raises(ValueError, match="provenance"):
         ledger.record_strategy_stage(first["version_hash"], "BACKTESTED", "reviewed", {})
@@ -169,10 +169,60 @@ def test_out_of_sample_review_requires_disjoint_versioned_evidence(tmp_path):
         ledger.record_strategy_stage(version_hash, "OUT_OF_SAMPLE", "reviewed", {
             "source": "walk_forward_review", "report_ids": report_ids[:2] + [inconclusive_id],
         })
+    ledger.record_shadow_observation(
+        "BTC/USD", "BUY", "Momentum", 0.8, 100, 0.01,
+        True, 0.01, preview_version=2, strategy_version_hash=version_hash,
+    )
+    ledger.resolve_shadow_observations("BTC/USD", 102)
     ledger.record_strategy_stage(version_hash, "OUT_OF_SAMPLE", "Reviewed seven-day OOS evidence", evidence)
     assert any(
         row["version_hash"] == version_hash and row["stage"] == "OUT_OF_SAMPLE"
         for row in ledger.strategy_versions()
     )
-    with pytest.raises(ValueError, match="not yet available"):
+    with pytest.raises(ValueError, match="observation IDs"):
         ledger.record_strategy_stage(version_hash, "LIMITED_LIVE_CANDIDATE", "reviewed", {})
+    assert ledger.shadow_review_ids(version_hash, "BTC/USD") == []
+
+    for _ in range(5):
+        ledger.record_shadow_observation(
+            "BTC/USD", "BUY", "Momentum", 0.8, 100, 0.01,
+            False, 0.01, preview_version=2,
+            strategy_version_hash=version_hash,
+        )
+    ledger.resolve_shadow_observations("BTC/USD", 98)
+    weak_ids = ledger.shadow_review_ids(version_hash, "BTC/USD")
+    with pytest.raises(ValueError, match="thresholds"):
+        ledger.record_strategy_stage(
+            version_hash, "LIMITED_LIVE_CANDIDATE", "weak evidence",
+            {"source": "shadow_review", "symbol": "BTC/USD", "observation_ids": weak_ids},
+        )
+
+    for _ in range(10):
+        ledger.record_shadow_observation(
+            "BTC/USD", "BUY", "Momentum", 0.8, 100, 0.01,
+            True, 0.01, preview_version=2,
+            strategy_version_hash=version_hash,
+        )
+    ledger.resolve_shadow_observations("BTC/USD", 102)
+    ids = ledger.shadow_review_ids(version_hash, "BTC/USD")
+    evidence = {"source": "shadow_review", "symbol": "BTC/USD", "observation_ids": ids}
+    with pytest.raises(ValueError, match="latest resolved"):
+        ledger.record_strategy_stage(
+            version_hash, "LIMITED_LIVE_CANDIDATE", "cherry picked",
+            {**evidence, "observation_ids": ids[:-1]},
+        )
+    with pytest.raises(ValueError, match="latest resolved"):
+        ledger.record_strategy_stage(
+            version_hash, "LIMITED_LIVE_CANDIDATE", "wrong version",
+            {**evidence, "observation_ids": [1, 2, 3, 4, 5]},
+        )
+    ledger.record_strategy_stage(
+        version_hash, "LIMITED_LIVE_CANDIDATE", "Reviewed recent shadow evidence", evidence,
+    )
+    assert next(row for row in ledger.strategy_versions()
+                if row["version_hash"] == version_hash)["stage"] == "LIMITED_LIVE_CANDIDATE"
+    assert ledger.get_setting("execution_mode", "paper") == "paper"
+    with pytest.raises(ValueError, match="Out-of-Sample"):
+        ledger.record_strategy_stage(
+            version_hash, "LIMITED_LIVE_CANDIDATE", "repeat", evidence,
+        )

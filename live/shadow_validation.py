@@ -32,16 +32,23 @@ class ShadowTradingValidator:
     def __init__(self, config: ShadowValidationConfig | None = None):
         self.config = config or ShadowValidationConfig()
 
-    def evaluate(self, observations) -> ShadowValidationReport:
+    def evaluate(self, observations, strategy_versions: dict[str, str] | None = None) -> ShadowValidationReport:
         rows = [dict(row) for row in observations]
-        legacy_samples = sum(
-            1 for row in rows
-            if row.get("resolved_at") and row.get("preview_version") != SHADOW_EXCHANGE_PREVIEW_VERSION
-        )
-        resolved = [
-            row for row in rows
-            if row.get("resolved_at") and row.get("preview_version") == SHADOW_EXCHANGE_PREVIEW_VERSION
-        ][:self.config.evidence_window]
+        resolved_all = [row for row in rows if row.get("resolved_at")]
+
+        def matches_current(row):
+            if strategy_versions is None:
+                return True
+            expected = strategy_versions.get(row.get("symbol"))
+            return bool(expected) and row.get("strategy_version_hash") == expected
+
+        eligible = [
+            row for row in resolved_all
+            if row.get("preview_version") == SHADOW_EXCHANGE_PREVIEW_VERSION
+            and matches_current(row)
+        ]
+        legacy_samples = len(resolved_all) - len(eligible)
+        resolved = eligible[:self.config.evidence_window]
         rows = resolved
         valid = [row for row in resolved if bool(row.get("valid"))]
         profitable = [
@@ -60,6 +67,8 @@ class ShadowTradingValidator:
 
         if resolved_samples < self.config.min_samples:
             reasons.append(
+                f"Needs at least {self.config.min_samples} current-strategy resolved shadow samples."
+                if strategy_versions is not None else
                 f"Needs at least {self.config.min_samples} resolved shadow samples."
             )
         if valid_rate < self.config.min_valid_rate:

@@ -1,3 +1,4 @@
+from config import APP_AUTH_TOKEN
 from web_app import WebCommandCenter
 
 
@@ -10,7 +11,11 @@ def create_app(center: WebCommandCenter | None = None):
             "to run the production API adapter."
         ) from exc
 
+    if center is None and not APP_AUTH_TOKEN:
+        raise RuntimeError("The FastAPI adapter requires ROGUE_QUANT_AUTH_TOKEN.")
     command_center = center or WebCommandCenter()
+    if not command_center.auth.required:
+        raise RuntimeError("The FastAPI adapter requires ROGUE_QUANT_AUTH_TOKEN.")
     app = FastAPI(title="Circuit Alpha API")
 
     def require_auth(x_rogue_token: str | None = Header(default=None)):
@@ -20,7 +25,7 @@ def create_app(center: WebCommandCenter | None = None):
                 detail="Invalid or missing auth token.",
             )
 
-    @app.get("/api/state")
+    @app.get("/api/state", dependencies=[Depends(require_auth)])
     def state():
         return command_center.state()
 

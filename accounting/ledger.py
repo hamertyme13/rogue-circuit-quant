@@ -5,11 +5,21 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 
-from live.strategy_registry import BACKTESTED, OUT_OF_SAMPLE, RESEARCH, SUSPENDED, strategy_identity
+from config import (
+    LIVE_CANDIDATE_EVIDENCE_WINDOW, LIVE_CANDIDATE_MIN_AVERAGE_RETURN,
+    LIVE_CANDIDATE_MIN_PROFITABLE_RATE, LIVE_CANDIDATE_MIN_SHADOW_SAMPLES,
+    LIVE_CANDIDATE_MIN_VALID_RATE,
+)
+from live.execution_safety import SHADOW_EXCHANGE_PREVIEW_VERSION
+from live.strategy_registry import (
+    BACKTESTED, LIMITED_LIVE_CANDIDATE, OUT_OF_SAMPLE, RESEARCH,
+    SUSPENDED, strategy_identity,
+)
 
 
 DEPOSIT = "DEPOSIT"
 WITHDRAWAL = "WITHDRAWAL"
+LIVE_EQUITY_LOOKBACK_MS = 25 * 3_600_000
 
 
 @dataclass
@@ -310,8 +320,8 @@ class InvestmentLedger:
     def record_strategy_stage(
         self, version_hash: str, stage: str, reason: str, evidence: dict,
     ) -> None:
-        """Append reviewed evidence; higher trading stages remain unavailable."""
-        if stage not in {BACKTESTED, OUT_OF_SAMPLE, SUSPENDED}:
+        """Append reviewed evidence without changing execution mode."""
+        if stage not in {BACKTESTED, OUT_OF_SAMPLE, LIMITED_LIVE_CANDIDATE, SUSPENDED}:
             raise ValueError("This strategy stage is not yet available for promotion.")
         if not isinstance(reason, str) or not reason.strip():
             raise ValueError("A promotion reason is required.")
@@ -336,7 +346,7 @@ class InvestmentLedger:
             conn.execute("BEGIN IMMEDIATE")
             previous = conn.execute(
                 """
-                SELECT stage FROM strategy_promotion_events
+                SELECT stage, created_at FROM strategy_promotion_events
                 WHERE version_hash = ? ORDER BY id DESC LIMIT 1
                 """,
                 (version_hash,),
@@ -349,6 +359,12 @@ class InvestmentLedger:
                 if previous["stage"] != BACKTESTED:
                     raise ValueError("Only Backtested versions can enter Out-of-Sample review.")
                 self._validate_out_of_sample_review(conn, version_hash, evidence)
+            if stage == LIMITED_LIVE_CANDIDATE:
+                if previous["stage"] != OUT_OF_SAMPLE:
+                    raise ValueError("Only Out-of-Sample versions can enter Limited Live Candidate review.")
+                self._validate_live_candidate_review(
+                    conn, version_hash, evidence, previous["created_at"],
+                )
             if stage == SUSPENDED and previous["stage"] == SUSPENDED:
                 raise ValueError("Strategy version is already suspended.")
             conn.execute(
@@ -408,6 +424,45 @@ class InvestmentLedger:
         if trade_count < 10 or sum(returns) <= 0:
             raise ValueError("Out-of-Sample trades or aggregate return are insufficient.")
 
+    @staticmethod
+    def _validate_live_candidate_review(
+        conn, version_hash: str, evidence: dict, oos_reviewed_at: str,
+    ) -> None:
+        symbol = evidence.get("symbol")
+        ids = evidence.get("observation_ids")
+        if (
+            evidence.get("source") != "shadow_review"
+            or not isinstance(symbol, str) or not symbol.endswith("/USD")
+            or not isinstance(ids, list) or not ids
+            or any(type(item) is not int or item <= 0 for item in ids)
+            or len(set(ids)) != len(ids)
+        ):
+            raise ValueError("Limited Live Candidate review needs a market and shadow observation IDs.")
+        rows = conn.execute(
+            """
+            SELECT id, valid, net_return FROM shadow_observations
+            WHERE symbol = ? AND strategy_version_hash = ?
+              AND preview_version = ? AND created_at > ? AND resolved_at IS NOT NULL
+            ORDER BY created_at DESC, id DESC LIMIT ?
+            """,
+            (symbol, version_hash, SHADOW_EXCHANGE_PREVIEW_VERSION, oos_reviewed_at,
+             LIVE_CANDIDATE_EVIDENCE_WINDOW),
+        ).fetchall()
+        if [row["id"] for row in rows] != ids:
+            raise ValueError("Shadow review must use the latest resolved observations for this version and market.")
+        if len(rows) < LIVE_CANDIDATE_MIN_SHADOW_SAMPLES:
+            raise ValueError("Insufficient resolved shadow observations for candidate review.")
+        returns = [row["net_return"] for row in rows]
+        if any(value is None or not isfinite(value) for value in returns):
+            raise ValueError("Shadow returns are incomplete or non-finite.")
+        count = len(rows)
+        if (
+            sum(bool(row["valid"]) for row in rows) / count < LIVE_CANDIDATE_MIN_VALID_RATE
+            or sum(value > 0 for value in returns) / count < LIVE_CANDIDATE_MIN_PROFITABLE_RATE
+            or sum(returns) / count < LIVE_CANDIDATE_MIN_AVERAGE_RETURN
+        ):
+            raise ValueError("Latest shadow evidence does not meet candidate thresholds.")
+
     def strategy_versions(self) -> list[dict]:
         with self._connect() as conn:
             rows = conn.execute(
@@ -447,7 +502,7 @@ class InvestmentLedger:
         """Persist immutable, no-order validation evidence without changing stage."""
         if (
             not isinstance(report, dict)
-            or report.get("validator_version") != "walk-forward-v1"
+            or report.get("validator_version") not in ("walk-forward-v1", "walk-forward-v2")
             or report.get("promotion_eligible") is not False
             or report.get("status") not in {"EVALUATED", "INCONCLUSIVE"}
             or not isinstance(report.get("symbol"), str)
@@ -1060,7 +1115,7 @@ class InvestmentLedger:
         with self._connect() as conn:
             return conn.execute(
                 """
-                SELECT symbol, action, strategy, confidence, entry_price,
+                SELECT id, symbol, action, strategy, confidence, entry_price,
                        exit_price, quantity, valid, cost_rate, gross_return,
                        net_return, reason, created_at, resolved_at,
                        preview_version, strategy_version_hash
@@ -1070,6 +1125,28 @@ class InvestmentLedger:
                 """,
                 (limit,),
             ).fetchall()
+
+    def shadow_review_ids(self, version_hash: str, symbol: str) -> list[int]:
+        with self._connect() as conn:
+            stage = conn.execute(
+                """
+                SELECT stage, created_at FROM strategy_promotion_events
+                WHERE version_hash = ? ORDER BY id DESC LIMIT 1
+                """,
+                (version_hash,),
+            ).fetchone()
+            if stage is None or stage["stage"] != OUT_OF_SAMPLE:
+                raise ValueError("Strategy must pass Out-of-Sample review first.")
+            return [row["id"] for row in conn.execute(
+                """
+                SELECT id FROM shadow_observations
+                WHERE symbol = ? AND strategy_version_hash = ?
+                  AND preview_version = ? AND created_at > ? AND resolved_at IS NOT NULL
+                ORDER BY created_at DESC, id DESC LIMIT ?
+                """,
+                (symbol, version_hash, SHADOW_EXCHANGE_PREVIEW_VERSION,
+                 stage["created_at"], LIVE_CANDIDATE_EVIDENCE_WINDOW),
+            ).fetchall()]
 
     def live_order_block_reason(
         self, session_id: str | None, max_session_orders: int,
@@ -1513,15 +1590,17 @@ class InvestmentLedger:
 
         with self._connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
-            first = conn.execute(
-                "SELECT observed_at_ms FROM live_equity_checks ORDER BY id LIMIT 1"
+            first_relevant = conn.execute(
+                """SELECT observed_at_ms FROM live_equity_checks
+                   WHERE observed_at_ms >= ? ORDER BY observed_at_ms LIMIT 1""",
+                (observed_at_ms - LIVE_EQUITY_LOOKBACK_MS,),
             ).fetchone()
             latest = conn.execute(
                 "SELECT observed_at_ms FROM live_equity_checks ORDER BY id DESC LIMIT 1"
             ).fetchone()
             if latest is not None and observed_at_ms <= latest["observed_at_ms"]:
                 raise ValueError("Kraken equity checkpoints must advance in time.")
-            if first is not None and coverage_start_ms > first["observed_at_ms"]:
+            if first_relevant is not None and coverage_start_ms > first_relevant["observed_at_ms"]:
                 raise ValueError("Kraken ledger window does not cover the equity baseline.")
             previously_seen = {
                 row["ledger_id"] for row in conn.execute(
@@ -1648,6 +1727,9 @@ class InvestmentLedger:
             "reasons": [],
             "sampled_daily_loss_percent": None,
             "sampled_drawdown_percent": None,
+            "daily_loss_baseline_usd": None,
+            "drawdown_peak_baseline_usd": None,
+            "baseline_observed_at_ms": None,
             "window_check_count": 0,
         }
         if not checks:
@@ -1691,6 +1773,9 @@ class InvestmentLedger:
                 drawdown = max(drawdown, (peak - value) / peak * 100)
             peak = max(peak, value)
         report["coverage_complete"] = True
+        report["daily_loss_baseline_usd"] = baseline_equity
+        report["drawdown_peak_baseline_usd"] = max(adjusted)
+        report["baseline_observed_at_ms"] = baseline_time
         report["sampled_daily_loss_percent"] = max(
             0.0, (baseline_equity - adjusted[-1]) / baseline_equity * 100
         )

@@ -54,3 +54,21 @@ def test_market_health_ignores_legacy_shadow_without_erasing_paper():
     )
     assert profiles["BTC/USD"].samples == 1
     assert profiles["BTC/USD"].average_shadow_return == 0.0
+
+
+def test_live_market_health_uses_only_current_strategy_outcomes():
+    old = {"strategy_version_hash": "old"}
+    current = {"strategy_version_hash": "current"}
+    profiles = MarketHealthEngine(min_samples=5).evaluate(
+        [{**_shadow("BTC/USD", 0.05), **old} for _ in range(5)]
+        + [{**_shadow("BTC/USD", -0.02), **current}],
+        [{"symbol": "BTC/USD", "pnl": 5.0, **old},
+         {"symbol": "BTC/USD", "pnl": -1.0, **current}],
+        strategy_versions={"BTC/USD": "current"},
+    )
+    assert profiles["BTC/USD"].status == LEARNING
+    assert profiles["BTC/USD"].samples == 2
+    assert profiles["BTC/USD"].paper_pnl == -1.0
+    assert MarketHealthEngine().evaluate(
+        [{**_shadow("BTC/USD", 0.05), **old}], [], strategy_versions={}
+    ) == {}

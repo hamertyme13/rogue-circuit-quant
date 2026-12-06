@@ -1,9 +1,9 @@
 # Rogue Circuit Website Integration
 
-Circuit Alpha can run as a local browser app today and as a backend API
-for the Rogue Circuit website later. The safest production shape is to keep the
-trading service private, put a reverse proxy or website backend in front of it,
-and require `ROGUE_QUANT_AUTH_TOKEN` for every write action.
+Circuit Alpha runs as a local browser app today. Website integration remains
+future work: keep the trading service private behind a website-owned backend,
+with user authentication, rate limits, and a separate deployment security review.
+The built-in server rejects non-loopback binding and non-local Host headers.
 
 ## Runtime Modes
 
@@ -16,30 +16,32 @@ export ROGUE_QUANT_MODE=paper
 Available modes:
 
 - `local`: local command center, no external access expected
-- `paper`: external dashboard/API allowed, live trading locked
-- `live_locked`: production-like API, live trading locked
-- `live_enabled`: production mode that permits live trading checks to pass
+- `paper`: paper workflows enabled, live trading locked
+- `live_locked`: live-readiness review, live trading locked
+- `live_enabled`: permits live checks to proceed only when all other gates pass
 - `maintenance`: read-only mode; write actions are blocked
 
 Live trading still requires the lower-level trading settings to allow live
-execution. The deployment mode is an additional product-level lock.
+execution. The deployment mode is an additional product-level lock, not network
+exposure authorization.
 
 ## Auth
 
-Set a token before exposing the app beyond your machine:
+Set a token for the FastAPI adapter; it refuses to start without one:
 
 ```bash
 export ROGUE_QUANT_AUTH_TOKEN="replace-with-a-long-random-token"
 ```
 
-Send it on write requests:
+Send it on all API requests:
 
 ```text
 X-Rogue-Token: replace-with-a-long-random-token
 ```
 
-`GET /api/state` remains readable for local dashboards. Keep the API private if
-portfolio values should not be visible.
+`GET /api/state` requires the token when it is configured. The built-in server
+accepts commands only from its loopback origin; the FastAPI adapter is not a
+ready-made public trading endpoint. Do not expose either directly to the internet.
 
 ## Credential Vault
 
@@ -138,6 +140,6 @@ FastAPI adapter:
 uvicorn api.fastapi_app:create_app --factory --host 127.0.0.1 --port 8765
 ```
 
-When connecting from the Rogue Circuit website, prefer a website-owned backend
-route that forwards allowed requests to this API. That keeps the trading token
-off the public frontend and gives you one place for rate limits and user auth.
+When connecting from the Rogue Circuit website, design a website-owned backend
+that forwards a narrow set of allowed requests. Keep the trading token off the
+public frontend and do not enable cross-origin browser calls to this API.
